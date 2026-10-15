@@ -205,44 +205,22 @@ private struct ManageSettings: View {
     private struct Destination: Identifiable {
         let id: String
         let title: String
-        let summary: String
         let symbol: String
     }
 
     private let destinations: [Destination] = [
-        Destination(
-            id: "customers", title: "Customers", summary: "Names, hourly, travel and commute rates, billing details, billing rules, a retainer, and the Wi-Fi networks and location used for detection.",
-            symbol: "person.2"
-        ),
-        Destination(
-            id: "projects", title: "Projects", summary: "Project numbers and names, the active project, and an optional hour budget with a burn-down.",
-            symbol: "folder"
-        ),
-        Destination(
-            id: "overview", title: "Overview and corrections", summary: "Day, week and month totals. Correct, add, duplicate or delete blocks in a table or on a draggable timeline.",
-            symbol: "calendar"
-        ),
-        Destination(
-            id: "invoices", title: "Invoices", summary: "The monthly invoices: PDF, UBL/Peppol, hours CSV, sending by email, and the full history.",
-            symbol: "doc.text"
-        ),
-        Destination(
-            id: "expenses", title: "Expenses and mileage", summary: "Parking, materials and kilometres per customer, added to the invoice as their own lines.",
-            symbol: "creditcard"
-        ),
-        Destination(
-            id: "vat", title: "VAT return", summary: "The quarterly turnover and VAT per rate, ready to copy into the Belastingdienst form.",
-            symbol: "percent"
-        ),
+        Destination(id: "customers", title: "Customers", symbol: "person.2"),
+        Destination(id: "projects", title: "Projects", symbol: "folder"),
+        Destination(id: "overview", title: "Overview and corrections", symbol: "calendar"),
+        Destination(id: "invoices", title: "Invoices", symbol: "doc.text"),
+        Destination(id: "expenses", title: "Expenses and mileage", symbol: "creditcard"),
+        Destination(id: "vat", title: "VAT return", symbol: "percent"),
     ]
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 FormSection(title: "Manage") {
-                    Text("Each of these opens its own window. The tabs around this one hold the app-wide settings.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
                     ForEach(destinations) { destination in
                         HStack(alignment: .firstTextBaseline, spacing: 12) {
                             Image(systemName: destination.symbol)
@@ -250,10 +228,6 @@ private struct ManageSettings: View {
                                 .frame(width: 20)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(destination.title).font(.headline)
-                                Text(destination.summary)
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             Spacer(minLength: 8)
                             Button("Open") {
@@ -312,9 +286,6 @@ private struct UpdateSettings: View {
                     .toggleStyle(.switch)
                     Button("Check now") { model.updateChecker.checkNow() }
                         .disabled(!model.updateChecker.isEnabled)
-                    Text("This is the only request Tickoala makes by itself.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
             }
             .padding(16)

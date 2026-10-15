@@ -41,9 +41,6 @@ struct InvoiceSettingsWindow: View {
                         Text("Default VAT rate: \(settings.defaultVatRatePercent) %")
                             .monospacedDigit()
                     }
-                    Text("New customers start with this rate. Change it per customer for 9%, 0% or reverse charge.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
 
                 FormSection(title: "Numbering") {
@@ -54,9 +51,6 @@ struct InvoiceSettingsWindow: View {
                         Text("Next number: \(settings.nextNumberText())")
                             .monospacedDigit()
                     }
-                    Text("Each customer and month gets one number. Reopening the same month keeps its number, and the counter never moves back, so a deleted number is not handed out twice.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
 
                 FormSection(title: "Email (SMTP)") {
@@ -79,9 +73,6 @@ struct InvoiceSettingsWindow: View {
                             .textFieldStyle(.roundedBorder)
                             .multilineTextAlignment(.leading)
                     }
-                    Text("These addresses get a copy of every invoice. Each client can add more.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     Toggle("Use TLS (port 465)", isOn: binding(\.smtpUseTLS))
                     Toggle("Attach the UBL/Peppol XML to the invoice email", isOn: binding(\.attachUBL))
                     Toggle("Attach the hours CSV to the invoice email", isOn: binding(\.attachHoursCSV))
@@ -92,9 +83,6 @@ struct InvoiceSettingsWindow: View {
                             .onSubmit { Keychain.setSMTPPassword(password) }
                     }
                     HStack {
-                        Text("The password is stored in the macOS Keychain, not in the database.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                         Spacer()
                         if sendingTest {
                             ProgressView().controlSize(.small)
@@ -133,9 +121,6 @@ struct InvoiceSettingsWindow: View {
                         ColorPicker("", selection: accentBinding, supportsOpacity: false)
                             .labelsHidden()
                     }
-                    Text("Colours the title, the header rule and the total line. Leave it untouched for plain greyscale.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     if settings.accentColorHex != nil {
                         Button("Reset to greyscale") {
                             settings.accentColorHex = nil

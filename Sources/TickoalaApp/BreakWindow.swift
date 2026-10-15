@@ -26,16 +26,6 @@ struct BreakWindow: View {
                 }
                 .padding()
             }
-
-            Divider()
-            HStack {
-                Text("The deduction is a calculation: your time entries stay unchanged, "
-                     + "so you can always adjust or turn off the break.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            .padding(10)
         }
         .frame(minWidth: 520, minHeight: 380)
         .tickoalaWindowBackground()
@@ -62,11 +52,6 @@ private struct WorkdaySettings: View {
                 ), displayedComponents: .hourAndMinute)
                 .labelsHidden()
             }
-            Text("A block that gets no stop signal — the Mac slept or Tickoala was closed — "
-                 + "is closed at the end time instead of running into the night. Automatic "
-                 + "check-ins and departures are rounded to the nearest half hour.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
 
             FormField(label: "Ask for a project") {
                 Picker("", selection: $model.projectPrompt) {
@@ -77,10 +62,6 @@ private struct WorkdaySettings: View {
                 .labelsHidden()
                 .frame(maxWidth: 240)
             }
-            Text("When Tickoala starts at a client — on arrival or after the laptop wakes from sleep — "
-                 + "ask which project to work on. The choice opens as a window and also sits in the menu.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
 
         FormSection(title: "Goals") {
@@ -114,21 +95,10 @@ private struct WorkdaySettings: View {
                     .frame(width: 180, alignment: .trailing)
                 }
             }
-            Text("A target for the day and the week, across all clients, shown with your "
-                 + "progress in the menu and the overview. Off by default.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
 
         FormSection(title: "Tags") {
             Toggle("Enable tags on blocks", isOn: $model.tagsEnabled)
-            Text("A free-form label beside the client and project (\"meeting\", \"admin\"). "
-                 + "With this on, every block gets a tag field, the overview shows a tag "
-                 + "breakdown and a tag filter, and the CSV export gains a tags column. "
-                 + "Off by default; tags that arrive with an import are held aside until "
-                 + "you switch this on.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
 
         FormSection(title: "Idle detection") {
@@ -147,12 +117,6 @@ private struct WorkdaySettings: View {
                     .frame(width: 220, alignment: .trailing)
                 }
             }
-            Text("While a block runs Tickoala watches for keyboard and mouse activity. "
-                 + "When you come back after being away longer than this, it asks whether to "
-                 + "discard that time. The recorded start and end stay unchanged; only the "
-                 + "worked duration drops, exactly like a break. Off by default.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -224,10 +188,6 @@ private struct NonWorkingDaysSection: View {
                     }
                 }
             }
-            Text("On a marked day the workday-end fallback does not apply: a block without "
-                 + "a stop signal closes at the end of the day instead.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
     }
 

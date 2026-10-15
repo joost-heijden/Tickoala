@@ -119,9 +119,6 @@ struct WelcomeView: View {
                 get: { model.launchAtLogin.isEnabled },
                 set: { model.launchAtLogin.setEnabled($0) }
             ))
-            Text("Tickoala can only watch Wi-Fi while it runs. "
-                 + "Turn this on to start it after every restart.")
-                .fixedSize(horizontal: false, vertical: true)
             if let error = model.launchAtLogin.errorMessage {
                 Text(error)
                     .foregroundStyle(.orange)

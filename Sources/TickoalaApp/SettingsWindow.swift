@@ -47,10 +47,6 @@ private struct GeneralSettings: View {
                         Text("Start Tickoala automatically at login")
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Text("Tickoala can only watch Wi-Fi while it runs. "
-                         + "Turn this on to start it after every restart.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                     if let error = model.launchAtLogin.errorMessage {
                         Text(error)
                             .foregroundStyle(.orange)
@@ -65,10 +61,6 @@ private struct GeneralSettings: View {
                         Text("Show the running timer next to the menu bar icon")
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Text("The elapsed time of the running block, ticking every second, so you can "
-                         + "read the clock without opening the menu. Off by default.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
 
                 FormSection(title: "Month revenue") {
@@ -80,10 +72,6 @@ private struct GeneralSettings: View {
                         Text("Show this month's revenue per customer in the menu")
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Text("The amount counts up every second while you work. Both are off by default. "
-                         + "If the running timer is also shown, it takes the icon and the revenue stays in the menu.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
 
                 FormSection(title: "Weekly summary") {
@@ -111,10 +99,6 @@ private struct GeneralSettings: View {
                                 .foregroundStyle(.orange)
                         }
                     }
-                    Text("A short recap of the hours, clients and amount of the week that just "
-                         + "ended, on the first day of the new week. Off by default.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
 
                 FormSection(title: "Project budgets") {
@@ -122,10 +106,6 @@ private struct GeneralSettings: View {
                         Text("Warn when a project reaches 80% and 100% of its hour budget")
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Text("Set an hour budget per project in the Projects window; the burn-down "
-                         + "then shows how much is left. This only adds the notification, off by default.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
 
                 FormSection(title: "About") {

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import TickoalaCore
 
@@ -7,6 +8,7 @@ struct OverviewWindow: View {
     @Environment(\.openWindow) private var openWindow
     @State private var selection: Int64?
     @State private var addingFor: Int64?
+    @State private var choosingProfileForBlock = false
     @State private var confirmDelete = false
     @State private var deleteTarget: Int64?
     @AppStorage("overview-view") private var viewMode: ViewMode = .table
@@ -92,6 +94,18 @@ struct OverviewWindow: View {
         .sheet(item: Binding(get: { addingFor.map(ProfileBox.init) }, set: { addingFor = $0?.id })) { box in
             AddEntrySheet(model: model, profileId: box.id) { addingFor = nil }
         }
+        .confirmationDialog(
+            "Add a block for which customer?",
+            isPresented: $choosingProfileForBlock,
+            titleVisibility: .visible
+        ) {
+            ForEach(model.profiles, id: \.profile.id) { item in
+                Button(item.profile.name) { addingFor = item.profile.id }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Choose the customer this block belongs to.")
+        }
     }
 
     private struct ProfileBox: Identifiable { var id: Int64 }
@@ -115,12 +129,14 @@ struct OverviewWindow: View {
                         Image(systemName: mode.symbol)
                             .tag(mode)
                             .help(mode.help)
+                            .accessibilityLabel(Text(mode.help))
                     }
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 152)
                 .fixedSize()
                 .help("Table, timeline, chart or heatmap")
+                .accessibilityLabel("View")
 
                 Spacer(minLength: 8)
 
@@ -158,7 +174,7 @@ struct OverviewWindow: View {
                         .accessibilityLabel("Add block")
                 }
                 .help("Add a new block")
-                .disabled(addProfileId == nil)
+                .disabled(model.profiles.isEmpty)
 
                 Button {
                     duplicateSelectedEntry()
@@ -296,21 +312,30 @@ struct OverviewWindow: View {
                         .help("Automatic break deduction, calculated per customer per day")
                 }
 
-                if model.overviewAmountCents > 0 {
-                    Text("Amount \(Formatting.money(cents: model.overviewAmountCents, currency: model.overviewCurrency))")
-                        .font(.headline)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .help("Net hours × the customer's hourly rate")
+                ForEach(Array(model.overviewAmounts.enumerated()), id: \.offset) { _, total in
+                    if total.amountCents > 0 {
+                        Text("Amount \(Formatting.money(cents: total.amountCents, currency: total.currency))")
+                            .font(.headline)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .help("Net hours × the customer's hourly rate, per currency")
+                    }
                 }
 
                 Spacer()
 
                 Button("Projects") {
+                    model.projectsWindowProfileId = preferredProfileId
+                        ?? model.projectsWindowProfileId
+                        ?? model.profiles.first?.profile.id
                     NSApp.activateForUI()
                     openWindow(id: "projects")
                 }
                 .fixedSize()
+
+                Button("Export CSV") { exportSelection() }
+                    .fixedSize()
+                    .help("Exports the shown period with the customer and tag filters")
 
                 Menu("Add block") {
                     ForEach(model.profiles, id: \.profile.id) { item in
@@ -386,17 +411,38 @@ struct OverviewWindow: View {
 
     private var canDelete: Bool { selectedRow != nil }
 
-    /// The customer the add button should use: the selected block's customer,
-    /// otherwise the active filter, otherwise the first customer.
-    private var addProfileId: Int64? {
+    /// The customer the current block or filter points at. `nil` means the user
+    /// has not chosen one, so an action must ask instead of picking the first.
+    private var preferredProfileId: Int64? {
         if let selectedRow { return selectedRow.entry.profileId }
         if let filter = model.profileFilter { return filter }
-        return model.profiles.first?.profile.id
+        return nil
     }
 
     private func addNewBlock() {
-        guard let profileId = addProfileId else { return }
-        addingFor = profileId
+        if let profileId = preferredProfileId {
+            addingFor = profileId
+        } else if model.profiles.count == 1, let only = model.profiles.first {
+            addingFor = only.profile.id
+        } else {
+            choosingProfileForBlock = true
+        }
+    }
+
+    /// Exports exactly what the table shows: same period, customer and tag.
+    private func exportSelection() {
+        guard let csv = model.exportCSV() else { return }
+        NSApp.activateForUI()
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = model.suggestedExportName()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.message = "Export the shown period (\(model.period.label.lowercased()))"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            model.errorMessage = "Could not export: \(error)"
+        }
     }
 
     /// A correction-form text field wins over the shortcuts, so ⌘D and ⌘Delete

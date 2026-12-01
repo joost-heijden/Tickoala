@@ -463,7 +463,10 @@ public final class Tracker {
 
     // MARK: - Status
 
-    public func status(now: Date = Date()) throws -> TrackerStatus {
+    /// The status of every active client. `includeTotals` can be turned off for
+    /// the once-a-second clock: the mode and elapsed time stay exact while the
+    /// day/week/month reports are only rebuilt on the slower content refresh.
+    public func status(now: Date = Date(), includeTotals: Bool = true) throws -> TrackerStatus {
         var statuses: [ProfileStatus] = []
 
         for profile in try store.profiles(includeInactive: false) {
@@ -482,15 +485,15 @@ public final class Tracker {
                 mode = .stopped
             }
 
-            let todayReport = try Reporting.report(
-                store: store, period: .day, containing: now, profileId: profile.id, now: now
-            )
-            let weekReport = try Reporting.report(
-                store: store, period: .week, containing: now, profileId: profile.id, now: now
-            )
-            let monthReport = try Reporting.report(
-                store: store, period: .month, containing: now, profileId: profile.id, now: now
-            )
+            let todayReport = includeTotals
+                ? try Reporting.report(store: store, period: .day, containing: now, profileId: profile.id, now: now)
+                : nil
+            let weekReport = includeTotals
+                ? try Reporting.report(store: store, period: .week, containing: now, profileId: profile.id, now: now)
+                : nil
+            let monthReport = includeTotals
+                ? try Reporting.report(store: store, period: .month, containing: now, profileId: profile.id, now: now)
+                : nil
             statuses.append(ProfileStatus(
                 profile: profile,
                 project: project,
@@ -498,11 +501,11 @@ public final class Tracker {
                 runningEntry: running,
                 pendingStopAt: state.pendingStopAt,
                 elapsedCurrent: running?.duration(now: now) ?? 0,
-                todayTotal: todayReport.netTotal,
-                weekTotal: weekReport.netTotal,
-                monthTotal: monthReport.netTotal,
-                todayBreak: todayReport.breakDeduction,
-                weekBreak: weekReport.breakDeduction,
+                todayTotal: todayReport?.netTotal ?? 0,
+                weekTotal: weekReport?.netTotal ?? 0,
+                monthTotal: monthReport?.netTotal ?? 0,
+                todayBreak: todayReport?.breakDeduction ?? 0,
+                weekBreak: weekReport?.breakDeduction ?? 0,
                 attention: state.attention
             ))
         }

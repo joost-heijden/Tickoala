@@ -39,74 +39,117 @@ public struct VATPeriod: Equatable, Sendable {
     }
 }
 
-/// One VAT rate in the return: the turnover and the VAT charged at that rate.
+/// One VAT rate in the return: the turnover and the VAT charged at that rate, in
+/// one currency. Several currencies are never added together.
 public struct VATLine: Equatable, Sendable {
     public var ratePercent: Int
+    public var currency: Currency
     /// Turnover excluding VAT, in cents.
     public var netCents: Int
     public var vatCents: Int
     public var totalCents: Int { netCents + vatCents }
 }
 
-/// The quarterly VAT return: turnover and VAT grouped by rate, ready to copy
-/// into the Belastingdienst's form. Built from the recorded hours and expenses,
-/// exactly as an invoice would show them.
+/// One issued document behind a VAT figure, so a total can be opened and traced.
+public struct VATDocument: Equatable, Sendable, Identifiable {
+    public var id: String { number }
+    public var number: String
+    public var profileName: String
+    public var issuedAt: Date
+    public var netCents: Int
+    public var vatCents: Int
+    public var currency: Currency
+    public var isCredit: Bool
+    public var ratePercent: Int
+}
+
+/// The totals for one currency. Euro and dollar turnover stay apart.
+public struct VATCurrencyTotal: Equatable, Sendable {
+    public var currency: Currency
+    public var netCents: Int
+    public var vatCents: Int
+
+    public var totalCents: Int { netCents + vatCents }
+}
+
+/// The quarterly VAT return: turnover and VAT grouped by rate and currency,
+/// built from the documents actually issued in the quarter: invoices and the
+/// credits that reverse them.
 public struct VATReport: Sendable {
     public var period: VATPeriod
-    /// One line per VAT rate that occurred, lowest rate first.
+    /// One line per rate and currency that occurred, lowest rate first.
     public var lines: [VATLine]
-
-    public var totalNetCents: Int { lines.reduce(0) { $0 + $1.netCents } }
-    public var totalVatCents: Int { lines.reduce(0) { $0 + $1.vatCents } }
-    public var totalCents: Int { totalNetCents + totalVatCents }
+    /// The issued documents the lines are built from.
+    public var documents: [VATDocument]
+    /// The totals per currency, never summed across currencies.
+    public var totalsByCurrency: [VATCurrencyTotal]
 }
 
 public enum VAT {
-    /// The return for a quarter. Every client is counted at its own VAT rate;
-    /// hours at the client's hourly rate plus the billable expenses, with the
-    /// VAT over the sum — the same figures an invoice for that client would show.
+    /// The return for a quarter. Every invoice and credit issued in the quarter
+    /// counts with the frozen figures from its own document, so the return matches
+    /// what the customer received. A credit is negative turnover and negative VAT
+    /// in the quarter it was issued.
     public static func report(
         store: Store,
         period: VATPeriod,
         now: Date = Date(),
         calendar: Calendar = Formatting.calendar
     ) throws -> VATReport {
-        var byRate: [Int: VATLine] = [:]
-        for profile in try store.profiles() {
-            let hours = try Reporting.report(
-                store: store, range: DateRange(start: period.start, end: period.end),
-                profileId: profile.id, now: now, calendar: calendar
+        struct Key: Hashable {
+            var rate: Int
+            var currency: Currency
+        }
+        var byKey: [Key: VATLine] = [:]
+        var documents: [VATDocument] = []
+        for item in try store.issuedInvoices()
+        where item.issuedAt >= period.start && item.issuedAt < period.end {
+            guard let invoice = try Invoicing.document(store: store, number: item.number) else { continue }
+            guard invoice.subtotalCents != 0 || invoice.vatCents != 0 else { continue }
+            let rate = max(0, invoice.vatRatePercent)
+            let key = Key(rate: rate, currency: invoice.currency)
+            var line = byKey[key] ?? VATLine(
+                ratePercent: rate, currency: invoice.currency, netCents: 0, vatCents: 0
             )
-            let hoursCents = profile.amountCents(for: hours.netTotal)
-            let expensesCents = try store
-                .expenses(profileId: profile.id, from: period.start, to: period.end)
-                .filter { $0.billable }
-                .reduce(0) { $0 + $1.amountCents }
-            let net = hoursCents + expensesCents
-            guard net != 0 else { continue }
-            let rate = max(0, profile.vatRatePercent)
-            let vat = Int((Double(net) * Double(rate) / 100).rounded())
-            var line = byRate[rate] ?? VATLine(ratePercent: rate, netCents: 0, vatCents: 0)
-            line.netCents += net
-            line.vatCents += vat
-            byRate[rate] = line
+            line.netCents += invoice.subtotalCents
+            line.vatCents += invoice.vatCents
+            byKey[key] = line
+            documents.append(VATDocument(
+                number: invoice.number,
+                profileName: invoice.profile.name,
+                issuedAt: invoice.issuedAt,
+                netCents: invoice.subtotalCents,
+                vatCents: invoice.vatCents,
+                currency: invoice.currency,
+                isCredit: invoice.isCredit,
+                ratePercent: rate
+            ))
         }
-        // A credit note reverses turnover and VAT. The Belastingdienst books it in
-        // the period it is issued, as negative turnover in the same rate, so a
-        // quarter that already declared the original is not reopened.
-        for credit in try store.issuedInvoices()
-        where credit.isCredit && credit.issuedAt >= period.start && credit.issuedAt < period.end {
-            guard let reversed = try? Invoicing.restoredCredit(store: store, credit: credit),
-                  reversed.subtotalCents != 0 || reversed.vatCents != 0 else { continue }
-            let rate = max(0, reversed.vatRatePercent)
-            var line = byRate[rate] ?? VATLine(ratePercent: rate, netCents: 0, vatCents: 0)
-            line.netCents += reversed.subtotalCents
-            line.vatCents += reversed.vatCents
-            byRate[rate] = line
-        }
-        let lines = byRate.values
+
+        let lines = byKey.values
             .filter { $0.netCents != 0 || $0.vatCents != 0 }
-            .sorted { $0.ratePercent < $1.ratePercent }
-        return VATReport(period: period, lines: lines)
+            .sorted {
+                if $0.currency != $1.currency { return $0.currency.rawValue < $1.currency.rawValue }
+                return $0.ratePercent < $1.ratePercent
+            }
+
+        var totals: [Currency: VATCurrencyTotal] = [:]
+        for line in lines {
+            var total = totals[line.currency] ?? VATCurrencyTotal(
+                currency: line.currency, netCents: 0, vatCents: 0
+            )
+            total.netCents += line.netCents
+            total.vatCents += line.vatCents
+            totals[line.currency] = total
+        }
+        return VATReport(
+            period: period,
+            lines: lines,
+            documents: documents.sorted {
+                if $0.issuedAt != $1.issuedAt { return $0.issuedAt > $1.issuedAt }
+                return $0.number > $1.number
+            },
+            totalsByCurrency: totals.values.sorted { $0.currency.rawValue < $1.currency.rawValue }
+        )
     }
 }

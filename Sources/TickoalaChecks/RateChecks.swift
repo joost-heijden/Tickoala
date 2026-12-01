@@ -56,7 +56,7 @@ func rateChecks() {
             expectEqual(report.byProfile.count, 1)
             expectEqual(report.byProfile.first?.net, 7.5 * 3600)
             expectEqual(report.byProfile.first?.hourlyRateCents, 10000)
-            expectEqual(report.amountCents, 75000, "7.5 hours x €100")
+            expectEqual(report.amountCents(in: .eur), 75000, "7.5 hours x €100")
         }
 
         test("without a rate the amount is zero") {
@@ -67,7 +67,7 @@ func rateChecks() {
                 status: .completed, source: .manual, note: nil
             )
             let report = try Reporting.report(store: fixture.store, period: .day, containing: at("2026-09-10"), now: at("2026-09-10 18:00"))
-            expectEqual(report.amountCents, 0)
+            expectEqual(report.amountCents(in: .eur), 0)
             expectEqual(report.byProfile.first?.amountCents, 0)
         }
 

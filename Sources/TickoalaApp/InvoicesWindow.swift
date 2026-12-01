@@ -11,11 +11,14 @@ struct InvoicesWindow: View {
     @State private var poNumbers: [Int64: String] = [:]
     @State private var emails: [Int64: String] = [:]
     @State private var attachCSV: [Int64: Bool] = [:]
+    @State private var attachHoursPDF: [Int64: Bool] = [:]
     @State private var status: String?
     @State private var sendingId: Int64?
     @State private var sendTarget: AppModel.InvoiceCandidate?
     @State private var deleteTarget: Store.IssuedInvoice?
     @State private var creditTarget: Store.IssuedInvoice?
+    @State private var creditSendTarget: Store.IssuedInvoice?
+    @State private var detailTarget: Store.IssuedInvoice?
     @State private var showHistory = true
 
     var body: some View {
@@ -41,10 +44,13 @@ struct InvoicesWindow: View {
             Divider()
             footer
         }
-        // Narrower and the history row is wider than the pane, clipping its left.
-        .frame(minWidth: 760, minHeight: 480)
+        // Narrower and the history row is wider than the pane, clipping its left
+        // — including the paid checkbox, which then cannot be clicked at all.
+        .frame(minWidth: 920, minHeight: 480)
         .tickoalaWindowBackground()
         .onAppear(perform: loadFields)
+        .onAppear(perform: openFocusedInvoiceIfNeeded)
+        .onChange(of: model.focusedInvoiceNumber) { _ in openFocusedInvoiceIfNeeded() }
         .confirmationDialog(
             "Send invoice to \(sendTarget?.profile.name ?? "")?",
             isPresented: Binding(get: { sendTarget != nil }, set: { if !$0 { sendTarget = nil } }),
@@ -59,7 +65,27 @@ struct InvoicesWindow: View {
             }
             Button("Cancel", role: .cancel) { sendTarget = nil }
         } message: {
-            Text(attachmentSummary(sendTarget))
+            Text(attachmentSummary(sendTarget) + " " + sendSummary(sendTarget))
+        }
+        .confirmationDialog(
+            "Send credit note \(creditSendTarget?.number ?? "")?",
+            isPresented: Binding(
+                get: { creditSendTarget != nil },
+                set: { if !$0 { creditSendTarget = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = creditSendTarget {
+                Button("Send to \(creditRecipient(target) ?? "")") {
+                    creditSendTarget = nil
+                    sendCreditNow(target)
+                }
+            }
+            Button("Cancel", role: .cancel) { creditSendTarget = nil }
+        } message: {
+            if let target = creditSendTarget {
+                Text(creditSendSummary(target))
+            }
         }
         .alert(
             "Delete invoice \(deleteTarget?.number ?? "")?",
@@ -88,6 +114,20 @@ struct InvoicesWindow: View {
             Button("Cancel", role: .cancel) { creditTarget = nil }
         } message: {
             Text("Creates a credit note that reverses this invoice, with its own number and a reference to the original. The original stays in the history.")
+        }
+        .sheet(item: $detailTarget) { item in
+            InvoiceDetailSheet(
+                model: model,
+                item: item,
+                onPDF: { detailTarget = nil; saveHistoryPDF(item) },
+                onUBL: { detailTarget = nil; saveHistoryUBL(item) },
+                onResend: { detailTarget = nil; resend(item) },
+                onCredit: { detailTarget = nil; creditTarget = item },
+                onShowPeriod: {
+                    detailTarget = nil
+                    model.showInvoicePeriod(historyPeriod(item))
+                }
+            )
         }
     }
 
@@ -173,18 +213,17 @@ struct InvoicesWindow: View {
                     ForEach(invoices) { invoice in
                         HStack(spacing: 8) {
                             if !invoice.isCredit {
-                                Button {
-                                    model.setInvoicePaid(invoice, paid: !invoice.isPaid)
-                                } label: {
-                                    Image(systemName: invoice.isPaid ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(invoice.isPaid ? .green : .secondary)
-                                }
-                                .buttonStyle(.borderless)
+                                Toggle("Paid", isOn: Binding(
+                                    get: { invoice.isPaid },
+                                    set: { model.setInvoicePaid(invoice, paid: $0) }
+                                ))
+                                .toggleStyle(.checkbox)
+                                .labelsHidden()
                                 .accessibilityLabel(invoice.isPaid ? "Mark unpaid" : "Mark paid")
                                 .help(invoice.isPaid ? "Paid — click to reopen" : "Mark this invoice as paid")
                             }
                             Button {
-                                model.showInvoicePeriod(DateRange(start: invoice.periodStart, end: invoice.periodEnd))
+                                detailTarget = invoice
                             } label: {
                                 HStack(spacing: 10) {
                                     Text(historyLabel(invoice))
@@ -196,6 +235,13 @@ struct InvoicesWindow: View {
                                         .foregroundStyle(invoice.isCredit ? .orange : .secondary)
                                         .lineLimit(1)
                                         .fixedSize()
+                                    if !invoice.hasSnapshot {
+                                        Text("reconstructed")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize()
+                                            .help("Issued before this version stored the document; made from current data")
+                                    }
                                     if invoice.isOverdue() {
                                         Text("\(invoice.daysLate())d late")
                                             .foregroundStyle(.orange)
@@ -212,7 +258,7 @@ struct InvoicesWindow: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .help("Show the period of this document")
+                            .help("Open this document")
 
                             if sendingId == invoice.profileId {
                                 ProgressView().controlSize(.small)
@@ -260,16 +306,50 @@ struct InvoicesWindow: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     }
+                    if let issued = issuedInvoice(for: candidate) {
+                        Toggle("Paid", isOn: Binding(
+                            get: { issued.isPaid },
+                            set: { model.setInvoicePaid(issued, paid: $0) }
+                        ))
+                        .toggleStyle(.checkbox)
+                        .accessibilityLabel(issued.isPaid ? "Mark unpaid" : "Mark paid")
+                        .help(issued.isPaid ? "Paid — click to reopen" : "Mark this invoice as paid")
+                    }
                 }
                 Text(summary(candidate))
                     .font(.callout)
                     .foregroundStyle(.secondary)
 
+                if candidate.lines.count > 1 {
+                    Text(lineSummary(candidate))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
                 let missing = missingFields(candidate)
                 if !missing.isEmpty {
-                    Text("⚠︎ Not ready to invoice: fill in \(missing.joined(separator: ", ")).")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
+                    HStack(spacing: 8) {
+                        Text("⚠︎ Not ready to invoice: fill in \(missing.joined(separator: ", ")).")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                        if missing.contains(where: { $0.hasPrefix("your ") }) {
+                            Button("Open invoice settings") {
+                                NSApp.activateForUI()
+                                openWindow(id: "invoice-settings")
+                            }
+                            .controlSize(.small)
+                        }
+                        if missing.contains(where: { !$0.hasPrefix("your ") }) {
+                            Button("Fill in customer details") {
+                                model.selectedCustomerId = candidate.profile.id
+                                NSApp.activateForUI()
+                                openWindow(id: "customers")
+                            }
+                            .controlSize(.small)
+                            .help("Opens this customer's address and billing fields")
+                        }
+                    }
                 }
 
                 HStack(spacing: 8) {
@@ -287,8 +367,11 @@ struct InvoicesWindow: View {
                         .help("Peppol/UBL invoice for your bookkeeping")
                     Button("Export CSV") { exportCSV(candidate) }
                     Spacer()
-                    Toggle("Include hours CSV", isOn: csvBinding(candidate))
-                        .toggleStyle(.checkbox)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Toggle("Include hours in PDF", isOn: hoursPDFBinding(candidate))
+                        Toggle("Include hours CSV", isOn: csvBinding(candidate))
+                    }
+                    .toggleStyle(.checkbox)
                     if sendingId == candidate.id {
                         ProgressView().controlSize(.small)
                     }
@@ -341,6 +424,12 @@ struct InvoicesWindow: View {
         return "Outstanding \(amounts)\(tail)"
     }
 
+    /// The stored invoice behind a candidate box, once its number is issued.
+    private func issuedInvoice(for candidate: AppModel.InvoiceCandidate) -> Store.IssuedInvoice? {
+        guard let number = candidate.number else { return nil }
+        return model.issuedInvoices().first { $0.number == number }
+    }
+
     private func summary(_ candidate: AppModel.InvoiceCandidate) -> String {
         let worked = Formatting.decimalHours(candidate.grossSeconds)
         let net = Formatting.decimalHours(candidate.netSeconds)
@@ -351,7 +440,26 @@ struct InvoicesWindow: View {
         if candidate.expensesCents > 0 {
             line += " + \(Formatting.money(cents: candidate.expensesCents, currency: candidate.profile.currency)) expenses"
         }
+        if candidate.totalCents != 0 {
+            line += " · subtotal \(Formatting.money(cents: candidate.subtotalCents, currency: candidate.profile.currency))"
+            line += " · VAT \(Formatting.money(cents: candidate.vatCents, currency: candidate.profile.currency))"
+            line += " · total \(Formatting.money(cents: candidate.totalCents, currency: candidate.profile.currency))"
+        }
         return line
+    }
+
+    /// The same lines the PDF and UBL will carry, so the preview cannot promise a
+    /// different amount than the document.
+    private func lineSummary(_ candidate: AppModel.InvoiceCandidate) -> String {
+        candidate.lines
+            .filter { $0.amountCents != 0 || $0.seconds != 0 }
+            .map { line in
+                let quantity = line.seconds != 0
+                    ? "\(Formatting.decimalHours(abs(line.seconds))) h"
+                    : "\(line.quantity ?? 1)"
+                return "\(line.label) (\(quantity)) \(Formatting.money(cents: line.amountCents, currency: candidate.profile.currency))"
+            }
+            .joined(separator: " · ")
     }
 
     private func poBinding(_ candidate: AppModel.InvoiceCandidate) -> Binding<String> {
@@ -375,14 +483,29 @@ struct InvoicesWindow: View {
         )
     }
 
+    private func hoursPDFBinding(_ candidate: AppModel.InvoiceCandidate) -> Binding<Bool> {
+        Binding(
+            get: { includeHoursPDF(candidate) },
+            set: { attachHoursPDF[candidate.id] = $0 }
+        )
+    }
+
     private func includeCSV(_ candidate: AppModel.InvoiceCandidate?) -> Bool {
         guard let candidate else { return false }
         return attachCSV[candidate.id] ?? model.invoiceSettings().attachHoursCSV
     }
 
+    private func includeHoursPDF(_ candidate: AppModel.InvoiceCandidate?) -> Bool {
+        guard let candidate else { return false }
+        return attachHoursPDF[candidate.id] ?? model.invoiceSettings().attachHoursPDF
+    }
+
     /// What will be attached to the invoice email, for the send confirmation.
     private func attachmentSummary(_ candidate: AppModel.InvoiceCandidate?) -> String {
-        var parts = ["the invoice PDF"]
+        let pdf = includeHoursPDF(candidate)
+            ? "the invoice PDF with the hours as extra pages"
+            : "the invoice PDF"
+        var parts = [pdf]
         if model.invoiceSettings().attachUBL { parts.append("the UBL/Peppol XML") }
         if includeCSV(candidate) { parts.append("the hours CSV") }
         let list = parts.count == 1
@@ -393,6 +516,18 @@ struct InvoicesWindow: View {
 
     private func email(_ candidate: AppModel.InvoiceCandidate) -> String {
         (emails[candidate.id] ?? candidate.profile.billingEmail ?? "").trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Who receives the invoice and which CC addresses get a copy, shown in the
+    /// confirmation so a resend is reviewed before it leaves.
+    private func sendSummary(_ candidate: AppModel.InvoiceCandidate?) -> String {
+        guard let candidate else { return "" }
+        let recipient = email(candidate)
+        var cc = model.invoiceSettings().ccRecipients
+        cc += InvoiceSettings.parseAddresses(candidate.profile.billingCc ?? "")
+        var parts = ["To: \(recipient.isEmpty ? "no address" : recipient)."]
+        if !cc.isEmpty { parts.append("CC: \(cc.joined(separator: ", ")).") }
+        return parts.joined(separator: " ")
     }
 
     private func canSend(_ candidate: AppModel.InvoiceCandidate) -> Bool {
@@ -412,6 +547,16 @@ struct InvoicesWindow: View {
         }
     }
 
+    /// Opens the document another pane asked for, such as a VAT row. Cleared at
+    /// once, so a second request for the same number still opens it.
+    private func openFocusedInvoiceIfNeeded() {
+        guard let number = model.focusedInvoiceNumber else { return }
+        model.focusedInvoiceNumber = nil
+        guard let item = model.issuedInvoices().first(where: { $0.number == number }) else { return }
+        showHistory = true
+        detailTarget = item
+    }
+
     private func createPDF(_ candidate: AppModel.InvoiceCandidate) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
@@ -422,7 +567,7 @@ struct InvoicesWindow: View {
             status = model.errorMessage ?? "Could not build the invoice."
             return
         }
-        if model.write(invoice, to: url) {
+        if model.write(invoice, to: url, includeHours: includeHoursPDF(candidate)) {
             status = "Invoice \(invoice.number) saved."
         }
         model.refresh()
@@ -489,23 +634,26 @@ struct InvoicesWindow: View {
         "\(invoice.isCredit ? "credit" : "invoice")-\(invoice.number)-\(safeName(invoice.profileName))"
     }
 
-    /// Rebuilds a stored invoice or credit from the recorded hours.
+    /// The frozen document behind a stored number, or a reconstruction for a row
+    /// from an older build.
     private func rebuild(_ item: Store.IssuedInvoice) -> Invoice? {
-        if item.isCredit { return model.makeCredit(item) }
-        return model.makeInvoice(profileId: item.profileId, period: historyPeriod(item), poNumber: item.poNumber)
+        model.issuedDocument(item)
     }
 
     private func saveHistoryPDF(_ item: Store.IssuedInvoice) {
-        guard let invoice = rebuild(item) else {
-            status = model.errorMessage ?? "Could not rebuild the invoice."
-            return
-        }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.nameFieldStringValue = "\(documentFile(item)).pdf"
         panel.message = "Save the \(item.isCredit ? "credit note" : "invoice") for \(item.profileName)"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        if model.write(invoice, to: url) {
+        guard let invoice = rebuild(item) else {
+            status = model.errorMessage ?? "Could not rebuild the invoice."
+            return
+        }
+        if model.write(
+            invoice, to: url,
+            includeHours: !item.isCredit && model.invoiceSettings().attachHoursPDF
+        ) {
             status = "\(item.isCredit ? "Credit" : "Invoice") \(invoice.number) saved."
             NSWorkspace.shared.open(url)
         }
@@ -514,15 +662,15 @@ struct InvoicesWindow: View {
     }
 
     private func saveHistoryUBL(_ item: Store.IssuedInvoice) {
-        guard let invoice = rebuild(item) else {
-            status = model.errorMessage ?? "Could not rebuild the invoice."
-            return
-        }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.xml]
         panel.nameFieldStringValue = "\(documentFile(item)).xml"
         panel.message = "Save the UBL/Peppol \(item.isCredit ? "credit note" : "invoice") for \(item.profileName)"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let invoice = rebuild(item) else {
+            status = model.errorMessage ?? "Could not rebuild the invoice."
+            return
+        }
         if model.writeUBL(invoice, to: url) {
             status = "UBL \(invoice.number) saved."
             NSWorkspace.shared.open(url)
@@ -580,10 +728,33 @@ struct InvoicesWindow: View {
         }
     }
 
-    /// Emails a stored credit note to the customer's billing address.
+    /// Emails a stored credit note to the customer's billing address, after the
+    /// confirmation has shown the recipient and CC list.
     private func resendCredit(_ item: Store.IssuedInvoice) {
-        guard let recipient = model.profile(id: item.profileId)?.billingEmail?
-            .trimmingCharacters(in: .whitespaces), !recipient.isEmpty else {
+        guard let recipient = creditRecipient(item), !recipient.isEmpty else {
+            status = "No email address for \(item.profileName)."
+            return
+        }
+        creditSendTarget = item
+    }
+
+    private func creditRecipient(_ item: Store.IssuedInvoice) -> String? {
+        model.profile(id: item.profileId)?.billingEmail?.trimmingCharacters(in: .whitespaces)
+    }
+
+    private func creditSendSummary(_ item: Store.IssuedInvoice) -> String {
+        let recipient = creditRecipient(item) ?? "no address"
+        var cc = model.invoiceSettings().ccRecipients
+        cc += InvoiceSettings.parseAddresses(model.profile(id: item.profileId)?.billingCc ?? "")
+        var text = "Attached: the credit PDF"
+        if model.invoiceSettings().attachUBL { text += " and the UBL/Peppol XML" }
+        text += ". To: \(recipient)."
+        if !cc.isEmpty { text += " CC: \(cc.joined(separator: ", "))." }
+        return text + " This cannot be undone."
+    }
+
+    private func sendCreditNow(_ item: Store.IssuedInvoice) {
+        guard let recipient = creditRecipient(item), !recipient.isEmpty else {
             status = "No email address for \(item.profileName)."
             return
         }
@@ -619,9 +790,12 @@ struct InvoicesWindow: View {
         sendingId = candidate.id
         status = "Sending invoice \(invoice.number)…"
         let csv = includeCSV(candidate)
+        let hours = includeHoursPDF(candidate)
         Task {
             do {
-                try await model.sendInvoice(invoice, to: recipient, attachCSV: csv)
+                try await model.sendInvoice(
+                    invoice, to: recipient, attachCSV: csv, includeHours: hours
+                )
                 status = "Invoice \(invoice.number) sent to \(recipient)."
             } catch {
                 status = "Sending failed: \(error)"
@@ -655,5 +829,182 @@ struct InvoicesWindow: View {
 
     private func safeName(_ name: String) -> String {
         name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+    }
+}
+/// The issued document itself: what the customer received, with the actions that
+/// belong to that number. The figures come from the frozen copy, never from the
+/// current rates or hours.
+private struct InvoiceDetailSheet: View {
+    @ObservedObject var model: AppModel
+    let item: Store.IssuedInvoice
+    let document: Invoice?
+    var onPDF: () -> Void
+    var onUBL: () -> Void
+    var onResend: () -> Void
+    var onCredit: () -> Void
+    var onShowPeriod: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    init(
+        model: AppModel,
+        item: Store.IssuedInvoice,
+        onPDF: @escaping () -> Void,
+        onUBL: @escaping () -> Void,
+        onResend: @escaping () -> Void,
+        onCredit: @escaping () -> Void,
+        onShowPeriod: @escaping () -> Void
+    ) {
+        self.model = model
+        self.item = item
+        self.document = model.issuedDocument(item)
+        self.onPDF = onPDF
+        self.onUBL = onUBL
+        self.onResend = onResend
+        self.onCredit = onCredit
+        self.onShowPeriod = onShowPeriod
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    facts
+                    lines
+                    totals
+                    if !item.hasSnapshot {
+                        Text("This number was issued before Tickoala stored the document. The figures are reconstructed from current data and can differ from what the customer received.")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(16)
+            }
+            Divider()
+            actions
+        }
+        .frame(width: 560, height: 520)
+        .tickoalaWindowBackground()
+    }
+
+    private var header: some View {
+        HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.isCredit ? "Credit \(item.number)" : "Invoice \(item.number)")
+                    .font(.title3.bold())
+                Text(item.profileName)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if item.isCredit {
+                Text("Credit note").foregroundStyle(.orange)
+            } else if item.isPaid {
+                Text("Paid").foregroundStyle(.green)
+            } else if item.isOverdue() {
+                Text("\(item.daysLate()) days late").foregroundStyle(.orange)
+            } else {
+                Text("Open").foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+    }
+
+    private var facts: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            fact("Period", periodText)
+            fact("Issued", Formatting.day(item.issuedAt))
+            if let due = item.dueAt, !item.isCredit {
+                fact("Due", Formatting.day(due))
+            }
+            if item.isCredit, let original = item.creditForNumber {
+                fact("Reverses", "invoice \(original)")
+            }
+            if let po = item.poNumber, !po.isEmpty {
+                fact("PO number", po)
+            }
+            if let sent = item.sentAt {
+                fact("Sent", Formatting.day(sent))
+            }
+            if let error = item.sendError, !error.isEmpty {
+                fact("Send error", error)
+            }
+        }
+    }
+
+    private var lines: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Lines").font(.headline)
+            if let document {
+                ForEach(Array(document.lines.enumerated()), id: \.offset) { _, line in
+                    HStack {
+                        Text(line.label).lineLimit(1)
+                        Spacer()
+                        Text(Formatting.money(cents: line.amountCents, currency: document.currency))
+                            .monospacedDigit()
+                    }
+                    .font(.callout)
+                }
+            } else {
+                Text("Could not read the document.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var totals: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Divider()
+            total("Subtotal", item.totalCents - vatCents)
+            total("VAT", vatCents)
+            total("Total", item.totalCents, bold: true)
+        }
+    }
+
+    private var vatCents: Int {
+        document?.vatCents ?? 0
+    }
+
+    private func fact(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label).foregroundStyle(.secondary).frame(width: 90, alignment: .leading)
+            Text(value)
+            Spacer()
+        }
+        .font(.callout)
+    }
+
+    private func total(_ label: String, _ cents: Int, bold: Bool = false) -> some View {
+        HStack {
+            Text(label).font(bold ? .headline : .callout)
+            Spacer()
+            Text(Formatting.money(cents: cents, currency: item.currency))
+                .font(bold ? .headline : .callout)
+                .monospacedDigit()
+        }
+    }
+
+    private var actions: some View {
+        HStack {
+            Button("PDF") { onPDF() }
+            Button("UBL") { onUBL() }
+            Button("Resend") { onResend() }
+            if !item.isCredit {
+                Button("Credit") { onCredit() }
+            }
+            Spacer()
+            Button("Show period") { onShowPeriod() }
+            Button("Close") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(12)
+    }
+
+    private var periodText: String {
+        let range = DateRange(start: item.periodStart, end: item.periodEnd)
+        let last = Formatting.calendar.date(byAdding: .day, value: -1, to: range.end) ?? range.end
+        return "\(Formatting.day(range.start)) – \(Formatting.day(last))"
     }
 }

@@ -9,6 +9,7 @@ struct WelcomeView: View {
     @ObservedObject var model: AppModel
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -138,10 +139,30 @@ struct WelcomeView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Spacer()
-            Button("Get started") { dismiss() }
-                .keyboardShortcut(.defaultAction)
+            Button(model.allProfiles.isEmpty ? "Add your first customer" : "Get started") {
+                getStarted()
+            }
+            .keyboardShortcut(.defaultAction)
         }
         .padding(12)
+    }
+
+    /// A new user lands on the first customer, then the first project, then the
+    /// timer. An existing user goes straight to the work window.
+    private func getStarted() {
+        dismiss()
+        NSApp.activateForUI()
+        if model.allProfiles.isEmpty {
+            model.wantsNewCustomerForm = true
+            openWindow(id: "customers")
+        } else {
+            if let first = model.activeProfiles.first, model.projects(for: first.id).isEmpty {
+                model.selectedCustomerId = first.id
+                openWindow(id: "customers")
+            } else {
+                openWindow(id: "main")
+            }
+        }
     }
 }
 

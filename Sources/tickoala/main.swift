@@ -1057,9 +1057,11 @@ func runVAT(_ arguments: Arguments) throws {
     print("VAT return \(period.label)  (\(Formatting.day(period.start)) to \(Formatting.day(lastDay)))")
     if report.lines.isEmpty { print("  nothing to declare"); return }
     for line in report.lines {
-        print("  \(String(format: "%3d%%", line.ratePercent))  turnover \(Formatting.money(cents: line.netCents).padding(toLength: 14, withPad: " ", startingAt: 0))  VAT \(Formatting.money(cents: line.vatCents))")
+        print("  \(String(format: "%3d%%", line.ratePercent)) \(line.currency.rawValue)  turnover \(Formatting.money(cents: line.netCents, currency: line.currency).padding(toLength: 14, withPad: " ", startingAt: 0))  VAT \(Formatting.money(cents: line.vatCents, currency: line.currency))")
     }
-    print("  total       turnover \(Formatting.money(cents: report.totalNetCents).padding(toLength: 14, withPad: " ", startingAt: 0))  VAT \(Formatting.money(cents: report.totalVatCents))")
+    for total in report.totalsByCurrency {
+        print("  total \(total.currency.rawValue)    turnover \(Formatting.money(cents: total.netCents, currency: total.currency).padding(toLength: 14, withPad: " ", startingAt: 0))  VAT \(Formatting.money(cents: total.vatCents, currency: total.currency))")
+    }
 }
 
 // MARK: - Report
@@ -1080,10 +1082,10 @@ func runReport(_ arguments: Arguments) throws {
     } else {
         print("total: \(Formatting.duration(report.total))  (\(Formatting.decimalHours(report.total)) hours)")
     }
-    if report.amountCents > 0 {
-        let currencies = Set(report.byProfile.map(\.currency))
-        let currency = currencies.count == 1 ? (currencies.first ?? .eur) : (profile?.currency ?? .eur)
-        print("amount: \(Formatting.money(cents: report.amountCents, currency: currency))")
+    for total in report.amountsByCurrency where total.amountCents > 0 {
+        print("amount: \(Formatting.money(cents: total.amountCents, currency: total.currency))")
+    }
+    if report.amountsByCurrency.contains(where: { $0.amountCents > 0 }) {
         let withRate = report.byProfile.filter { $0.hasHourlyRate }
         if profile == nil, withRate.count > 1 {
             for item in withRate {

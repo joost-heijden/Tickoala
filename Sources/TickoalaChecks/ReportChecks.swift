@@ -121,5 +121,26 @@ func reportChecks() {
             expectEqual(Formatting.duration(-10), "0:00", "never negative")
             expectEqual(Formatting.decimalHours(5.5 * 3600), "5.50")
         }
+
+        test("the cheap clock keeps elapsed time exact and leaves totals to the slow refresh") {
+            let fixture = try Fixture()
+            try fixture.project(fixture.profileA)
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: nil,
+                startedAt: at("2026-09-10 09:00"), endedAt: at("2026-09-10 17:00"),
+                status: .completed, source: .manual, note: nil
+            )
+            _ = try fixture.tracker.start(profileId: fixture.profileA.id, now: at("2026-09-10 18:00"))
+
+            let cheap = try fixture.tracker.status(
+                now: at("2026-09-10 18:30"), includeTotals: false
+            )
+            let entry = try expectNotNil(cheap.profiles.first)
+            expectEqual(entry.elapsedCurrent, 30 * 60, "the running clock is exact")
+            expectEqual(entry.todayTotal, 0, "the report is not rebuilt on the clock tick")
+
+            let full = try fixture.tracker.status(now: at("2026-09-10 18:30"), includeTotals: true)
+            expectEqual(full.profiles.first?.todayTotal, 8.5 * 3600, "the slow refresh fills in the totals")
+        }
     }
 }

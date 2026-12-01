@@ -1,4 +1,5 @@
 import Foundation
+import PDFKit
 import TickoalaCore
 
 func invoiceChecks() {
@@ -38,6 +39,7 @@ func invoiceChecks() {
             settings.nextInvoiceNumber = 7
             settings.logoFileName = "logo.png"
             settings.accentColorHex = "#33405A"
+            settings.attachHoursPDF = true
             try fixture.store.updateInvoiceSettings(settings)
 
             let loaded = try fixture.store.invoiceSettings()
@@ -196,6 +198,58 @@ func invoiceChecks() {
                 for: invoice, to: "client@example.com", pdf: Data("x".utf8), includeUBL: false
             )
             expectEqual(withoutUBL.attachments.map(\.name), ["invoice-\(invoice.number).pdf"])
+        }
+
+        test("the hour sheet lists the blocks, the break and the total") {
+            let fixture = try Fixture()
+            try fixture.store.updateBreakRule(
+                profileId: fixture.profileA.id,
+                rule: BreakRule(enabled: true, minutes: 30, thresholdMinutes: 360)
+            )
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: nil,
+                startedAt: at("2026-08-10 09:00"), endedAt: at("2026-08-10 17:00"),
+                status: .completed, source: .manual, note: "Migration"
+            )
+            let hours = try InvoiceHours.build(
+                store: fixture.store, profileId: fixture.profileA.id,
+                from: at("2026-08-01"), to: at("2026-09-01")
+            )
+            expectEqual(hours.lines.count, 2, "the block and the break deduction")
+            expectEqual(hours.lines.first?.label, "(no project)")
+            expectEqual(hours.lines.first?.note, "Migration")
+            expectEqual(hours.lines.last?.label, "Break deduction")
+            expect(hours.lines.last?.isBreakDeduction == true, "the break is marked")
+            expectEqual(hours.totalSeconds, 7.5 * 3600, "8 hours minus the 30 minute break")
+        }
+
+        test("the hours follow the invoice as extra PDF pages") {
+            let fixture = try Fixture()
+            try fixture.store.updateProfile(id: fixture.profileA.id, hourlyRateCents: 10000)
+            let month = Invoicing.previousMonthRange(containing: at("2026-09-01"))
+            for day in 1...20 {
+                for hour in [8, 10, 12] {
+                    _ = try fixture.store.createEntry(
+                        profileId: fixture.profileA.id, projectId: nil,
+                        startedAt: at(String(format: "2026-08-%02d %02d:00", day, hour)),
+                        endedAt: at(String(format: "2026-08-%02d %02d:00", day, hour + 1)),
+                        status: .completed, source: .manual, note: nil
+                    )
+                }
+            }
+            let invoice = try Invoicing.invoice(
+                store: fixture.store, profileId: fixture.profileA.id, period: month
+            )
+            let hours = try InvoiceHours.build(
+                store: fixture.store, profileId: fixture.profileA.id,
+                from: month.start, to: month.end
+            )
+            let plain = try expectNotNil(PDFDocument(data: InvoicePDF.data(for: invoice)))
+            let withHours = try expectNotNil(
+                PDFDocument(data: InvoicePDF.data(for: invoice, hours: hours))
+            )
+            expectEqual(plain.pageCount, 1)
+            expect(withHours.pageCount > plain.pageCount, "the hour sheet adds pages behind the invoice")
         }
 
         test("a manual number edit skips numbers that already exist") {
@@ -386,6 +440,152 @@ func invoiceChecks() {
             )
             let replacement = try Invoicing.invoice(store: fixture.store, profileId: fixture.profileB.id, period: august)
             expectEqual(replacement.number, "0002", "the deleted number is not reused")
+        }
+
+        test("an issued invoice keeps its lines, dates and amounts after data changes") {
+            let fixture = try Fixture()
+            try fixture.store.updateProfile(id: fixture.profileA.id, hourlyRateCents: 10000)
+            let period = Invoicing.previousMonthRange(containing: at("2026-09-01"))
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: nil,
+                startedAt: at("2026-08-10 09:00"), endedAt: at("2026-08-10 17:00"),
+                status: .completed, source: .manual, note: nil
+            )
+            let issued = try Invoicing.invoice(
+                store: fixture.store, profileId: fixture.profileA.id, period: period,
+                issuedAt: at("2026-09-01 09:00")
+            )
+            expectEqual(issued.subtotalCents, 80000)
+            expectEqual(issued.vatCents, 16800)
+
+            // Everything the invoice was built from changes afterwards.
+            try fixture.store.updateProfile(id: fixture.profileA.id, hourlyRateCents: 12000)
+            try fixture.store.updateProfileInvoicing(
+                id: fixture.profileA.id, billingAddress: "Changed Street 9\n9999 ZZ Elsewhere",
+                vatNumber: "", vatRatePercent: 9, poNumber: ""
+            )
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: nil,
+                startedAt: at("2026-08-11 09:00"), endedAt: at("2026-08-11 17:00"),
+                status: .completed, source: .manual, note: nil
+            )
+
+            let again = try Invoicing.invoice(
+                store: fixture.store, profileId: fixture.profileA.id, period: period,
+                poNumber: "PO-9", issuedAt: at("2026-09-10 09:00")
+            )
+            expectEqual(again.number, issued.number)
+            expectEqual(again.lines, issued.lines, "the issued lines are frozen")
+            expectEqual(again.subtotalCents, issued.subtotalCents, "the rate change did not rewrite the invoice")
+            expectEqual(again.vatCents, issued.vatCents, "the VAT rate change did not rewrite the invoice")
+            expectEqual(again.vatRatePercent, 21)
+            expectEqual(again.issuedAt, issued.issuedAt, "the issue date is frozen")
+            expectEqual(again.profile.billingAddress, issued.profile.billingAddress, "the address is frozen")
+            expectEqual(again.poNumber, "PO-9", "the PO can still be filled in before sending")
+            let stored = try expectNotNil(fixture.store.issuedInvoice(number: issued.number))
+            expect(stored.hasSnapshot, "the document itself is stored with the number")
+        }
+
+        test("a credit note mirrors the frozen original, not the current data") {
+            let fixture = try Fixture()
+            try fixture.store.updateProfile(id: fixture.profileA.id, hourlyRateCents: 10000)
+            let period = Invoicing.previousMonthRange(containing: at("2026-09-01"))
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: nil,
+                startedAt: at("2026-08-10 09:00"), endedAt: at("2026-08-10 17:00"),
+                status: .completed, source: .manual, note: nil
+            )
+            let original = try Invoicing.invoice(
+                store: fixture.store, profileId: fixture.profileA.id, period: period,
+                issuedAt: at("2026-09-01 09:00")
+            )
+
+            try fixture.store.updateProfile(id: fixture.profileA.id, hourlyRateCents: 20000)
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: nil,
+                startedAt: at("2026-08-11 09:00"), endedAt: at("2026-08-11 17:00"),
+                status: .completed, source: .manual, note: nil
+            )
+            let credit = try Invoicing.credit(
+                store: fixture.store, originalNumber: original.number,
+                issuedAt: at("2026-09-05 09:00")
+            )
+            expectEqual(credit.totalCents, -original.totalCents, "the credit reverses the issued amount")
+            expectEqual(credit.subtotalCents, -original.subtotalCents)
+            expectEqual(credit.vatCents, -original.vatCents)
+            expectEqual(credit.lines, original.lines.map {
+                var line = $0
+                line.seconds = -$0.seconds
+                line.amountCents = -$0.amountCents
+                line.quantity = $0.quantity.map { -$0 }
+                return line
+            })
+            let restored = try Invoicing.restoredCredit(
+                store: fixture.store,
+                credit: try expectNotNil(fixture.store.issuedInvoice(number: credit.number))
+            )
+            expectEqual(restored.lines, credit.lines, "the credit is read from its own frozen copy")
+        }
+
+        test("the draft preview and the issued document use the same figures") {
+            let fixture = try Fixture()
+            try fixture.store.updateProfile(id: fixture.profileA.id, hourlyRateCents: 10000)
+            _ = try fixture.store.setRetainer(
+                profileId: fixture.profileA.id, description: "Support", amountCents: 25000
+            )
+            let period = Invoicing.previousMonthRange(containing: at("2026-09-01"))
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: nil,
+                startedAt: at("2026-08-10 09:00"), endedAt: at("2026-08-10 10:00"),
+                status: .completed, source: .manual, note: nil
+            )
+            let draft = try Invoicing.draft(
+                store: fixture.store, profileId: fixture.profileA.id, period: period
+            )
+            expectEqual(draft.subtotalCents, 35000, "one hour plus the fixed fee")
+            let issued = try Invoicing.invoice(
+                store: fixture.store, profileId: fixture.profileA.id, period: period
+            )
+            expectEqual(issued.subtotalCents, draft.subtotalCents)
+            expectEqual(issued.vatCents, draft.vatCents)
+            expectEqual(issued.totalCents, draft.totalCents)
+        }
+
+        test("a retainer-only customer still appears as an invoice candidate") {
+            let fixture = try Fixture()
+            _ = try fixture.store.setRetainer(
+                profileId: fixture.profileA.id, description: "Support", amountCents: 25000
+            )
+            let period = Invoicing.previousMonthRange(containing: at("2026-09-01"))
+            let draft = try Invoicing.draft(
+                store: fixture.store, profileId: fixture.profileA.id, period: period
+            )
+            expectEqual(draft.grossSeconds, 0, "no hours at all")
+            expect(draft.hasAmounts, "the fixed fee gives the draft an amount")
+            expectEqual(draft.subtotalCents, 25000)
+        }
+
+        test("a second request for the same period reuses the stored document") {
+            let fixture = try Fixture()
+            try fixture.store.updateProfile(id: fixture.profileA.id, hourlyRateCents: 10000)
+            let period = Invoicing.previousMonthRange(containing: at("2026-09-01"))
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: nil,
+                startedAt: at("2026-08-10 09:00"), endedAt: at("2026-08-10 17:00"),
+                status: .completed, source: .manual, note: nil
+            )
+            let first = try Invoicing.invoice(
+                store: fixture.store, profileId: fixture.profileA.id, period: period
+            )
+            // A second connection, as a second app or CLI invocation would open.
+            let other = try Store(path: fixture.path)
+            try other.updateProfile(id: fixture.profileA.id, hourlyRateCents: 20000)
+            let second = try Invoicing.invoice(
+                store: other, profileId: fixture.profileA.id, period: period
+            )
+            expectEqual(second.number, first.number)
+            expectEqual(second.totalCents, first.totalCents, "the stored document wins")
+            expectEqual(try other.issuedInvoices().count, 1, "only one number is handed out")
         }
     }
 }

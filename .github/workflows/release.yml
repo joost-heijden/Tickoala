@@ -29,6 +29,9 @@ jobs:
       - name: Build Tickoala.app
         run: ./scripts/build-app.sh release
 
+      - name: Run checks before publishing
+        run: swift run TickoalaChecks
+
       - name: Zip the app bundle
         run: |
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then

@@ -21,6 +21,18 @@ final class AppModel: ObservableObject {
 
     /// Which customer the Customers window shows and where the Projects open.
     @Published var selectedCustomerId: Int64?
+    /// The customer the Projects window shows. Kept apart from the Customers
+    /// selection, so opening projects for one customer never retargets another
+    /// window that is already open.
+    @Published var projectsWindowProfileId: Int64?
+    /// Set when a task route wants the new-customer form opened straight away.
+    @Published var wantsNewCustomerForm = false
+    /// The customer shown in the detached customer window, so a second window can
+    /// show a different customer than the list.
+    @Published var detachedCustomerId: Int64?
+    /// Every customer, including archived ones, for the management list and for
+    /// keeping an archived customer reachable.
+    @Published private(set) var allProfiles: [Profile] = []
 
     /// Detect presence from the network name or from the Mac's location.
     @Published var presenceSource: PresenceSource = .wifi {
@@ -190,7 +202,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var overviewByDayProject: [DayProjectTotal] = []
     /// Net seconds per weekday and hour of day, for the heatmap.
     @Published private(set) var heatmapCells: [HeatmapCell] = []
-    @Published private(set) var overviewAmountCents: Int = 0
+    /// The amount per currency in the shown period, never mixed into one total.
+    @Published private(set) var overviewAmounts: [CurrencyAmount] = []
 
     /// Burn-down per project that has a budget, keyed by project id. Empty when
     /// no budget is set anywhere, so the feature is invisible by default.
@@ -233,6 +246,13 @@ final class AppModel: ObservableObject {
 
     private var tracker: Tracker?
     private var timer: Timer?
+    /// The last `PRAGMA data_version`, to detect a write from the CLI or
+    /// Shortcuts without rebuilding every report every second.
+    private var lastDataVersion: Int64 = 0
+    private var lastFullRefresh = Date.distantPast
+    /// The last error caused by reading, so a successful refresh only clears its
+    /// own error and not a message from an action the user has to see.
+    private var lastReadError: String?
     private var wifiObserver: AnyCancellable?
     private var updateObserver: AnyCancellable?
     private var loginObserver: AnyCancellable?
@@ -351,7 +371,7 @@ final class AppModel: ObservableObject {
         }
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            Task { @MainActor in self?.tickClock() }
         }
 
         // Restore the chosen detection source before the watcher starts.
@@ -590,6 +610,39 @@ final class AppModel: ObservableObject {
         return Goal(weeklyMinutes: weeklyGoalMinutes, days: days, workedSeconds: overviewTotal)
     }
 
+    /// Once per second: the clock and the timer state. Reports, project lists and
+    /// charts are left alone; those come from `refresh()`.
+    func tickClock() {
+        guard let tracker else { return }
+        do {
+            try tracker.tick()
+            let fresh = try tracker.status(includeTotals: false)
+            var merged = fresh
+            if let old = status {
+                let totals = Dictionary(uniqueKeysWithValues: old.profiles.map { ($0.profile.id, $0) })
+                for index in merged.profiles.indices {
+                    guard let cached = totals[merged.profiles[index].profile.id] else { continue }
+                    merged.profiles[index].todayTotal = cached.todayTotal
+                    merged.profiles[index].weekTotal = cached.weekTotal
+                    merged.profiles[index].monthTotal = cached.monthTotal
+                    merged.profiles[index].todayBreak = cached.todayBreak
+                    merged.profiles[index].weekBreak = cached.weekBreak
+                }
+            }
+            status = merged
+        } catch {
+            errorMessage = "\(error)"
+        }
+        // Other processes (the CLI, Shortcuts) commit to the same database. WAL
+        // makes that visible here, and `data_version` changes when it happened.
+        // Poll it on the slow cadence, so a year of entries is not re-read every
+        // second.
+        let version = tracker.store.database.dataVersion
+        if version != lastDataVersion || Date().timeIntervalSince(lastFullRefresh) >= 5 {
+            refresh()
+        }
+    }
+
     /// Once per second: finalize delayed stops and refresh the status.
     func refresh() {
         // The same tick drives the update check; it does nothing until the day is over.
@@ -598,6 +651,7 @@ final class AppModel: ObservableObject {
         do {
             try tracker.tick()
             status = try tracker.status()
+            allProfiles = try tracker.store.profiles(includeInactive: true)
             // A prompt about a switch is worthless once nothing runs any more.
             if pendingNetworkSwitch != nil, try tracker.store.runningEntries().isEmpty {
                 pendingNetworkSwitch = nil
@@ -616,9 +670,16 @@ final class AppModel: ObservableObject {
             allProjectsPerProfile = all
             reloadBudgets()
             nonWorkingDays = try tracker.store.nonWorkingDays()
-            errorMessage = nil
+            lastDataVersion = tracker.store.database.dataVersion
+            lastFullRefresh = Date()
+            if let readError = lastReadError, errorMessage == readError {
+                errorMessage = nil
+            }
+            lastReadError = nil
         } catch {
-            errorMessage = "\(error)"
+            let message = "\(error)"
+            lastReadError = message
+            errorMessage = message
         }
         monitorIdle()
         ensureSelectedCustomer()
@@ -721,6 +782,8 @@ final class AppModel: ObservableObject {
         let ids = profiles.map { $0.profile.id }
         if let selectedCustomerId, ids.contains(selectedCustomerId) { return }
         selectedCustomerId = ids.first
+        if let projectsWindowProfileId, ids.contains(projectsWindowProfileId) { return }
+        projectsWindowProfileId = selectedCustomerId
     }
 
     // MARK: - Wi-Fi
@@ -816,8 +879,8 @@ final class AppModel: ObservableObject {
 
     // MARK: - Customer management
 
-    /// Adds a customer with at least one Wi-Fi network. Returns `false` for
-    /// invalid input or a network that already belongs to another customer.
+    /// Adds a customer. A Wi-Fi network is optional: without one the customer can
+    /// be started by hand and detection can be added later.
     @discardableResult
     func addCustomer(
         name: String,
@@ -836,20 +899,31 @@ final class AppModel: ObservableObject {
             errorMessage = "Enter a name for the customer."
             return false
         }
-        guard !cleaned.isEmpty else {
-            errorMessage = "Link at least one Wi-Fi network to the customer."
-            return false
-        }
         do {
-            let profile = try tracker.store.createProfile(
-                name: name, contexts: cleaned, hourlyRateCents: hourlyRateCents, currency: currency,
-                vatRatePercent: invoiceSettings().defaultVatRatePercent
-            )
+            let profile: Profile
+            if cleaned.isEmpty {
+                guard try tracker.store.profiles().allSatisfy({
+                    $0.name.caseInsensitiveCompare(name) != .orderedSame
+                }) else {
+                    errorMessage = "A customer named \(name) already exists."
+                    return false
+                }
+                profile = try tracker.store.ensureProfile(name: name)
+                try tracker.store.updateProfile(
+                    id: profile.id, hourlyRateCents: hourlyRateCents, currency: currency
+                )
+            } else {
+                profile = try tracker.store.createProfile(
+                    name: name, contexts: cleaned, hourlyRateCents: hourlyRateCents, currency: currency,
+                    vatRatePercent: invoiceSettings().defaultVatRatePercent
+                )
+            }
             try tracker.store.updateProfileInvoicing(
                 id: profile.id, billingAddress: billingAddress, vatNumber: vatNumber,
                 vatRatePercent: invoiceSettings().defaultVatRatePercent, poNumber: ""
             )
             selectedCustomerId = profile.id
+            projectsWindowProfileId = profile.id
             refresh()
             return true
         } catch {
@@ -968,6 +1042,10 @@ final class AppModel: ObservableObject {
     func deleteCustomer(id: Int64, undoManager: UndoManager? = nil) {
         guard let tracker else { return }
         do {
+            guard try !tracker.store.hasIssuedDocuments(profileId: id) else {
+                errorMessage = "This customer has issued invoices. Archive the customer instead, so the history stays intact."
+                return
+            }
             let backup = try tracker.store.deleteProfile(id: id)
             record("Delete customer",
                 perform: { [weak self] in
@@ -1012,6 +1090,22 @@ final class AppModel: ObservableObject {
             return match.profile
         }
         return profiles.first?.profile
+    }
+
+    /// The customer the management list shows: also an archived one, so it can be
+    /// reviewed and reactivated.
+    var managedCustomer: Profile? {
+        if let selectedCustomerId,
+           let match = allProfiles.first(where: { $0.id == selectedCustomerId }) {
+            return match
+        }
+        return allProfiles.first
+    }
+
+    /// Every customer that can still be chosen for new work. Archived customers
+    /// stay out of the timer and its menus.
+    var activeProfiles: [Profile] {
+        allProfiles.filter(\.active)
     }
 
     // MARK: - Quick start (menu bar)
@@ -1546,7 +1640,10 @@ final class AppModel: ObservableObject {
     func reloadOverview() {
         guard let tracker else { return }
         do {
-            let report = try Reporting.report(store: tracker.store, period: period, containing: anchor, profileId: profileFilter)
+            let report = try Reporting.report(
+                store: tracker.store, period: period, containing: anchor,
+                profileId: profileFilter, tag: tagsEnabled ? tagFilter : nil
+            )
             var entries = try tracker.store.entries(from: report.range.start, to: report.range.end, profileId: profileFilter)
             // The tag filter narrows the table and the footer totals only; the
             // tag breakdown keeps every tag, so the filter stays switchable.
@@ -1593,7 +1690,7 @@ final class AppModel: ObservableObject {
             overviewByProject = report.byProject
             overviewByProfile = report.byProfile
             overviewByTag = report.byTag
-            overviewAmountCents = report.amountCents
+            overviewAmounts = report.amountsByCurrency
             overviewByDayProject = try chartRows(store: tracker.store, report: report, entries: entries)
             heatmapCells = Heatmap.cells(entries: entries)
         } catch {
@@ -1664,15 +1761,6 @@ final class AppModel: ObservableObject {
 
     var overviewRange: DateRange {
         Reporting.range(period, containing: anchor)
-    }
-
-    /// The currency for the overview amount: that of the shown customer(s). If
-    /// multiple currencies are in view there is no sensible total, so we fall back
-    /// to the chosen customer, or euros otherwise.
-    var overviewCurrency: Currency {
-        let currencies = Set(overviewByProfile.map(\.currency))
-        if currencies.count == 1, let only = currencies.first { return only }
-        return selectedCustomer?.currency ?? .eur
     }
 
     func shiftPeriod(_ direction: Int) {
@@ -1918,12 +2006,16 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// CSV of the shown period.
+    /// CSV of the shown period, with the same customer and tag filters as the
+    /// table on screen.
     func exportCSV() -> String? {
         guard let tracker else { return nil }
         do {
             let range = overviewRange
-            return try CSVExport.export(store: tracker.store, from: range.start, to: range.end, profileId: profileFilter)
+            return try CSVExport.export(
+                store: tracker.store, from: range.start, to: range.end,
+                profileId: profileFilter, tag: tagsEnabled ? tagFilter : nil
+            )
         } catch {
             errorMessage = "\(error)"
             return nil
@@ -1947,6 +2039,14 @@ final class AppModel: ObservableObject {
 
     /// Whether one invoice covers a month, a week or two weeks.
     @Published var invoicePeriodKind: InvoicePeriodKind = .month
+
+    /// A document another pane asked to open, such as a VAT figure. The invoices
+    /// view consumes it and clears it, so the same number can be requested again.
+    @Published var focusedInvoiceNumber: String?
+    /// The workspace tab a Settings route asked for. The workspace consumes it.
+    @Published var requestedWorkspaceTab: String?
+    /// The invoicing section (documents, costs or VAT) a route asked for.
+    @Published var requestedInvoicingSection: String?
 
     /// Moves the invoices window one period forward or back.
     func shiftInvoicePeriod(_ direction: Int) {
@@ -1978,32 +2078,38 @@ final class AppModel: ObservableObject {
         var netSeconds: TimeInterval
         var expensesCents: Int = 0
         var amountCents: Int
+        var subtotalCents: Int = 0
+        var vatCents: Int = 0
+        var totalCents: Int = 0
+        var lines: [InvoiceLine] = []
         var number: String?
+        var highlights: Int = 0
         var id: Int64 { profile.id }
     }
 
-    /// Every customer with hours in the invoiced period, or with an already issued
-    /// invoice for it. The window lists these.
+    /// Every customer whose draft invoice for the period has content, or that
+    /// already has a number for it. The draft is the same calculation the final
+    /// document uses, so a retainer-only customer appears here too.
     func invoiceCandidates() -> [InvoiceCandidate] {
         guard let tracker else { return [] }
         let period = invoicePeriod
         var result: [InvoiceCandidate] = []
         for profile in (try? tracker.store.profiles()) ?? [] {
-            let report = try? Reporting.report(
-                store: tracker.store, range: period, profileId: profile.id
-            )
+            guard let draft = try? Invoicing.draft(
+                store: tracker.store, profileId: profile.id, period: period
+            ) else { continue }
             let number = try? tracker.store.issuedInvoiceNumber(profileId: profile.id, periodStart: period.start)
-            let gross = report?.total ?? 0
-            let expenses = (try? tracker.store.expenses(profileId: profile.id, from: period.start, to: period.end)) ?? []
-            let expenseCents = expenses.filter { $0.billable }.reduce(0) { $0 + $1.amountCents }
-            if gross <= 0 && number == nil && expenseCents == 0 { continue }
-            let net = report?.netTotal ?? 0
+            if draft.grossSeconds <= 0 && !draft.hasAmounts && number == nil { continue }
             result.append(InvoiceCandidate(
-                profile: profile,
-                grossSeconds: gross,
-                netSeconds: net,
-                expensesCents: expenseCents,
-                amountCents: profile.amountCents(for: net) + expenseCents,
+                profile: draft.profile,
+                grossSeconds: draft.grossSeconds,
+                netSeconds: draft.netSeconds,
+                expensesCents: draft.expensesCents,
+                amountCents: draft.subtotalCents,
+                subtotalCents: draft.subtotalCents,
+                vatCents: draft.vatCents,
+                totalCents: draft.totalCents,
+                lines: draft.lines,
                 number: number
             ))
         }
@@ -2104,18 +2210,48 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// The issued document exactly as it was frozen, or a reconstruction for
+    /// rows from an older build. This is what history PDF, UBL and resend use.
+    func issuedDocument(_ item: Store.IssuedInvoice) -> Invoice? {
+        guard let tracker else { return nil }
+        do {
+            return try Invoicing.document(store: tracker.store, number: item.number)
+        } catch {
+            errorMessage = "\(error)"
+            return nil
+        }
+    }
+
     func profile(id: Int64) -> Profile? {
         try? tracker?.store.profile(id: id)
     }
 
-    func write(_ invoice: Invoice, to url: URL) -> Bool {
+    func write(_ invoice: Invoice, to url: URL, includeHours: Bool = false) -> Bool {
         do {
-            try InvoicePDF.data(for: invoice).write(to: url)
+            try InvoicePDF.data(for: invoice, hours: includeHours ? try invoiceHours(for: invoice) : nil)
+                .write(to: url)
             return true
         } catch {
             errorMessage = "Could not write the invoice: \(error)"
             return false
         }
+    }
+
+    /// The hour sheet that can follow the invoice as extra PDF pages. The frozen
+    /// sheet is used for an issued document, so its pages match what was sent.
+    private func invoiceHours(for invoice: Invoice) throws -> InvoiceHours {
+        guard let tracker else {
+            throw TrackerError.invalidRange("the database is not open")
+        }
+        if let stored = try Invoicing.storedHours(store: tracker.store, number: invoice.number) {
+            return stored
+        }
+        return try InvoiceHours.build(
+            store: tracker.store,
+            profileId: invoice.profile.id,
+            from: invoice.periodStart,
+            to: invoice.periodEnd
+        )
     }
 
     /// Writes the UBL/Peppol XML for the invoice, for import in bookkeeping.
@@ -2129,9 +2265,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Sends the invoice as a PDF attachment, optionally with the hour sheet CSV.
-    /// Blocking SMTP runs off the main thread; the Keychain supplies the password.
-    func sendInvoice(_ invoice: Invoice, to recipient: String, attachCSV: Bool) async throws {
+    /// Sends the invoice as a PDF attachment, optionally with the hour sheet as
+    /// extra PDF pages and/or the hours CSV. Blocking SMTP runs off the main
+    /// thread; the Keychain supplies the password.
+    func sendInvoice(
+        _ invoice: Invoice,
+        to recipient: String,
+        attachCSV: Bool,
+        includeHours: Bool = false
+    ) async throws {
         let settings = invoiceSettings()
         guard settings.canSendEmail else {
             throw SMTPError.configuration("Set the SMTP server and sender address under Invoice settings first.")
@@ -2156,12 +2298,19 @@ final class AppModel: ObservableObject {
             csv = Data(text.utf8)
         }
         let message = InvoiceEmail.message(
-            for: invoice, to: recipient, pdf: InvoicePDF.data(for: invoice),
+            for: invoice, to: recipient,
+            pdf: InvoicePDF.data(for: invoice, hours: includeHours ? try invoiceHours(for: invoice) : nil),
             csv: csv, includeUBL: settings.attachUBL
         )
-        try await Task.detached(priority: .userInitiated) {
-            try SMTPClient.send(message, configuration: configuration)
-        }.value
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try SMTPClient.send(message, configuration: configuration)
+            }.value
+        } catch {
+            try? tracker?.store.recordInvoiceSend(number: invoice.number, error: "\(error)")
+            throw error
+        }
+        try? tracker?.store.recordInvoiceSend(number: invoice.number)
     }
 
     /// Sends a short message to yourself, to check the settings.

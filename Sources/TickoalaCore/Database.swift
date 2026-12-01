@@ -55,6 +55,12 @@ public final class Database {
         sqlite3_close_v2(handle)
     }
 
+    /// Changes when another connection commits to the database. Used to notice
+    /// a write from the CLI or Shortcuts without polling every table.
+    public var dataVersion: Int64 {
+        (try? query("PRAGMA data_version;").first?.int("data_version")) ?? 0
+    }
+
     public func execute(_ sql: String) throws {
         var error: UnsafeMutablePointer<CChar>?
         if sqlite3_exec(handle, sql, nil, nil, &error) != SQLITE_OK {
@@ -73,6 +79,20 @@ public final class Database {
             throw currentError()
         }
         return sqlite3_last_insert_rowid(handle)
+    }
+
+    /// Runs `body` inside one SQLite transaction. Any throw rolls everything
+    /// back, so a business action is either fully stored or not at all.
+    public func transaction<T>(_ body: () throws -> T) throws -> T {
+        try execute("BEGIN IMMEDIATE;")
+        do {
+            let value = try body()
+            try execute("COMMIT;")
+            return value
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
     }
 
     public func query(_ sql: String, _ parameters: [SQLValue] = []) throws -> [Row] {

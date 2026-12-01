@@ -17,9 +17,9 @@ struct InvoiceSettingsWindow: View {
             VStack(alignment: .leading, spacing: 18) {
                 FormSection(title: "Sender") {
                     FormField(label: "Name") { FormTextField(text: binding(\.senderName)) }
-                    FormFieldStacked(label: "Address") {
-                        TextField("", text: binding(\.senderAddress), axis: .vertical)
-                            .lineLimit(2...4)
+                    FormField(label: "Address") {
+                        TextField("", text: binding(\.senderAddress), prompt: Text("Street, postal code, city"), axis: .vertical)
+                            .lineLimit(1...4)
                             .textFieldStyle(.roundedBorder)
                             .multilineTextAlignment(.leading)
                     }
@@ -76,6 +76,7 @@ struct InvoiceSettingsWindow: View {
                     Toggle("Use TLS (port 465)", isOn: binding(\.smtpUseTLS))
                     Toggle("Attach the UBL/Peppol XML to the invoice email", isOn: binding(\.attachUBL))
                     Toggle("Attach the hours CSV to the invoice email", isOn: binding(\.attachHoursCSV))
+                    Toggle("Add the hours as extra pages to the invoice PDF", isOn: binding(\.attachHoursPDF))
                     FormField(label: "Password") {
                         SecureField("", text: $password)
                             .textFieldStyle(.roundedBorder)

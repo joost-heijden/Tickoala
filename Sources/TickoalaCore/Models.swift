@@ -3,7 +3,7 @@ import Foundation
 /// Automatic break deduction per client. The deduction is a calculation applied
 /// on top of the raw blocks: time entries are never modified by it, so the rule
 /// can always be adjusted or switched off.
-public struct BreakRule: Equatable, Sendable {
+public struct BreakRule: Equatable, Sendable, Codable {
     /// Is the automatic deduction enabled for this client?
     public var enabled: Bool
     /// How much break is taken off the hours per worked day.
@@ -41,7 +41,7 @@ public struct BreakRule: Equatable, Sendable {
 /// How a client's hours are turned into a bill. Everything is off by default:
 /// zero rounding, no minimum, no surcharges, which leaves the invoice untouched.
 /// Applied when the invoice is built, never to the recorded time.
-public struct BillingRules: Equatable, Sendable {
+public struct BillingRules: Equatable, Sendable, Codable {
     /// Round invoiced time to this many minutes (15 for quarter hours). 0 = off.
     public var roundingMinutes: Int
     /// Round up instead of to the nearest increment.
@@ -104,7 +104,7 @@ public struct BillingRules: Equatable, Sendable {
 
 /// The currency in which a client invoices. Only the symbol and the code differ;
 /// amounts are always stored in whole cents.
-public enum Currency: String, CaseIterable, Sendable {
+public enum Currency: String, CaseIterable, Sendable, Codable {
     case eur = "EUR"
     case usd = "USD"
 
@@ -140,7 +140,7 @@ public enum PresenceSource: String, CaseIterable, Sendable {
 /// (Wi-Fi networks), for example a guest and a staff network at the same client.
 /// The hourly rate is stored in whole cents, so rounding errors never creep into
 /// amounts.
-public struct Profile: Equatable, Identifiable, Sendable {
+public struct Profile: Equatable, Identifiable, Sendable, Codable {
     public var id: Int64
     public var name: String
     public var contexts: [String]

@@ -6,6 +6,11 @@ import TickoalaCore
 /// the overview, invoices and the lists. Opened with "Open Tickoala" from the menu.
 struct MainWindow: View {
     @ObservedObject var model: AppModel
+    /// When the window is embedded in the workspace, opening hours or invoicing
+    /// switches the workspace tab instead of opening a second window.
+    var onOpenHours: (() -> Void)? = nil
+    var onOpenInvoicing: (() -> Void)? = nil
+    var onOpenHoursFor: ((Int64) -> Void)? = nil
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
 
@@ -15,6 +20,7 @@ struct MainWindow: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    quickStart
                     if model.profiles.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("No customer configured yet.")
@@ -23,7 +29,10 @@ struct MainWindow: View {
                         }
                     }
                     ForEach(model.profiles, id: \.profile.id) { item in
-                        CustomerCard(model: model, item: item)
+                        CustomerCard(
+                            model: model, item: item,
+                            onOpenHours: onOpenHoursFor.map { open in { open(item.profile.id) } }
+                        )
                     }
                 }
                 .padding(16)
@@ -54,8 +63,7 @@ struct MainWindow: View {
         .padding(14)
     }
 
-    private var koala: some View {
-        Group {
+    private var koala: some View {        Group {
             if let image = koalaImage {
                 Image(nsImage: image)
                     .renderingMode(.template)
@@ -83,13 +91,50 @@ struct MainWindow: View {
         return image
     }
 
+    /// Favourite and recent customer+project pairs, one click each, so a stopped
+    /// day can pick up where it left off without hunting through the projects.
+    @ViewBuilder
+    private var quickStart: some View {
+        let favorites = model.favoriteStarts
+        let recents = model.recentStarts
+        let starts = favorites + recents.filter { recent in
+            !favorites.contains(where: { $0.id == recent.id })
+        }
+        if !starts.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Start again").font(.headline)
+                HStack(spacing: 8) {
+                    ForEach(starts.prefix(8)) { start in
+                        quickStartButton(start)
+                    }
+                }
+            }
+        }
+    }
+
+    private func quickStartButton(_ start: AppModel.QuickStart) -> some View {
+        Button {
+            model.startQuick(profileId: start.profileId, projectId: start.projectId)
+        } label: {
+            Text(start.label)
+                .lineLimit(1)
+        }
+        .help("Start tracking \(start.label)")
+    }
+
     private var footer: some View {
         HStack(spacing: 10) {
-            Button("Overview") { open("overview") }
+            Button("Overview") {
+                if let onOpenHours { onOpenHours() } else { open("overview") }
+            }
             Button("Invoices") {
-                NSApp.activateForUI()
-                model.showCurrentInvoicePeriod()
-                openWindow(id: "invoices")
+                if let onOpenInvoicing {
+                    onOpenInvoicing()
+                } else {
+                    NSApp.activateForUI()
+                    model.showCurrentInvoicePeriod()
+                    openWindow(id: "invoices")
+                }
             }
             // Grouped in a menu: seven buttons in one row overflow the window at
             // its minimum width and clip the last ones.
@@ -131,6 +176,7 @@ struct MainWindow: View {
 private struct CustomerCard: View {
     @ObservedObject var model: AppModel
     let item: ProfileStatus
+    var onOpenHours: (() -> Void)? = nil
 
     @Environment(\.colorSchemeContrast) private var contrast
 
@@ -149,7 +195,17 @@ private struct CustomerCard: View {
             }
 
             HStack(spacing: 6) {
-                Text("Today \(Formatting.duration(item.todayTotal))")
+                if let onOpenHours {
+                    Button {
+                        onOpenHours()
+                    } label: {
+                        Text("Today \(Formatting.duration(item.todayTotal))")
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show this customer's blocks for today")
+                } else {
+                    Text("Today \(Formatting.duration(item.todayTotal))")
+                }
                 Text("· Week \(Formatting.duration(item.weekTotal))")
                 if item.todayBreak > 0 {
                     Text("· break −\(Formatting.duration(item.todayBreak))")

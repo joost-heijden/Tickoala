@@ -63,6 +63,17 @@ public struct DayTotal: Equatable, Sendable {
     public var net: TimeInterval { max(0, total - breakDeduction) }
 }
 
+/// An amount in one currency. Report totals never add different currencies.
+public struct CurrencyAmount: Equatable, Sendable {
+    public var currency: Currency
+    public var amountCents: Int
+
+    public init(currency: Currency, amountCents: Int) {
+        self.currency = currency
+        self.amountCents = amountCents
+    }
+}
+
 public struct Report: Sendable {
     public var range: DateRange
     /// Recorded time with any recorded breaks already taken off, but before the
@@ -91,15 +102,20 @@ public struct Report: Sendable {
     /// Whether any block in the window carries a tag, so the tag breakdown only
     /// appears when there is something to show.
     public var hasTags: Bool
+    /// The sum of the amounts per currency. Several currencies are kept apart,
+    /// since they cannot be added up into one figure.
+    public var amountsByCurrency: [CurrencyAmount]
     public var openCount: Int
     public var runningCount: Int
 
     /// What remains after the deduction.
     public var netTotal: TimeInterval { max(0, total - breakDeduction) }
 
-    /// The sum of the amounts of all clients. Clients without a rate count as
-    /// zero; if there is no rate anywhere, this is zero too.
-    public var amountCents: Int { byProfile.reduce(0) { $0 + $1.amountCents } }
+    /// The amount for one currency, for callers that already know it. Zero when
+    /// nothing was worked in that currency.
+    public func amountCents(in currency: Currency) -> Int {
+        amountsByCurrency.first { $0.currency == currency }?.amountCents ?? 0
+    }
 }
 
 public enum Reporting {
@@ -135,6 +151,7 @@ public enum Reporting {
         period: ReportPeriod,
         containing date: Date,
         profileId: Int64? = nil,
+        tag: String? = nil,
         now: Date = Date(),
         calendar: Calendar = Formatting.calendar
     ) throws -> Report {
@@ -142,21 +159,30 @@ public enum Reporting {
             store: store,
             range: range(period, containing: date, calendar: calendar),
             profileId: profileId,
+            tag: tag,
             now: now,
             calendar: calendar
         )
     }
 
     /// The same over an explicit half-open window, for a period that is not one
-    /// of the day/week/month shapes (such as a two-week invoice).
+    /// of the day/week/month shapes (such as a two-week invoice). A `tag` narrows
+    /// every figure to the blocks that carry it, so the footer, chart and export
+    /// stay consistent with the table.
     public static func report(
         store: Store,
         range: DateRange,
         profileId: Int64? = nil,
+        tag: String? = nil,
         now: Date = Date(),
         calendar: Calendar = Formatting.calendar
     ) throws -> Report {
-        let entries = try store.entries(from: range.start, to: range.end, profileId: profileId)
+        let allEntries = try store.entries(from: range.start, to: range.end, profileId: profileId)
+        let entries = tag.map { wanted in
+            allEntries.filter { entry in
+                entry.tags.contains { $0.caseInsensitiveCompare(wanted) == .orderedSame }
+            }
+        } ?? allEntries
 
         var perProject: [Int64?: TimeInterval] = [:]
         // Per day and project, so the automatic break can be charged against the
@@ -269,6 +295,12 @@ public enum Reporting {
         }
         byProfile.sort { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
 
+        var amounts: [Currency: Int] = [:]
+        for item in byProfile { amounts[item.currency, default: 0] += item.amountCents }
+        let amountsByCurrency = amounts
+            .map { CurrencyAmount(currency: $0.key, amountCents: $0.value) }
+            .sorted { $0.currency.rawValue < $1.currency.rawValue }
+
         func projectTotals(_ seconds: [Int64?: TimeInterval]) throws -> [ProjectTotal] {
             var totals: [ProjectTotal] = []
             for (projectId, value) in seconds {
@@ -306,6 +338,7 @@ public enum Reporting {
             byKind: byKind,
             byTag: byTag,
             hasTags: hasTags,
+            amountsByCurrency: amountsByCurrency,
             openCount: entries.filter { $0.status == .open }.count,
             runningCount: entries.filter { $0.status == .running }.count
         )
@@ -317,12 +350,16 @@ public enum Reporting {
         from: Date,
         to: Date,
         profileId: Int64? = nil,
+        tag: String? = nil,
         now: Date = Date(),
         calendar: Calendar = Formatting.calendar
     ) throws -> [ProfileDay: TimeInterval] {
         var worked: [ProfileDay: TimeInterval] = [:]
         var manualBreak: [ProfileDay: TimeInterval] = [:]
         for entry in try store.entries(from: from, to: to, profileId: profileId) where entry.kind == .work {
+            if let tag, !entry.tags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                continue
+            }
             let key = ProfileDay(profileId: entry.profileId, day: calendar.startOfDay(for: entry.startedAt))
             worked[key, default: 0] += entry.duration(now: now)
             manualBreak[key, default: 0] += entry.breakDuration

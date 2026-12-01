@@ -24,7 +24,7 @@ struct MenuContent: View {
 
         if model.profiles.isEmpty {
             Text("No customer configured yet")
-            Button("Add customer…") { openCustomers() }
+            Button("Add customer…") { openNewCustomer() }
         }
 
         idlePrompt
@@ -78,6 +78,7 @@ struct MenuContent: View {
                     }
                     Divider()
                     Button("Manage projects") {
+                        model.projectsWindowProfileId = item.profile.id
                         NSApp.activateForUI()
                         openWindow(id: "projects")
                     }
@@ -147,6 +148,11 @@ struct MenuContent: View {
             Divider()
             Button("Back up everything…") { model.backupToFilePanel() }
             Button("Restore from a backup…") { model.restoreFromFilePanel() }
+        }
+
+        Button("Welcome screen…") {
+            NSApp.activateForUI()
+            openWindow(id: "welcome")
         }
 
         Button("Settings…") {
@@ -310,6 +316,12 @@ struct MenuContent: View {
     private func openCustomers() {
         NSApp.activateForUI()
         openWindow(id: "customers")
+    }
+
+    /// Opens the Customers window with the new-customer form already showing.
+    private func openNewCustomer() {
+        model.wantsNewCustomerForm = true
+        openCustomers()
     }
 
     /// A burn-down line for the menu: a warning sign once the budget is near or

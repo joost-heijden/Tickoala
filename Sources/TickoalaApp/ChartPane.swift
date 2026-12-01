@@ -84,6 +84,10 @@ struct ChartPane: View {
                 y: .value(metric.axisTitle, metric.value(row))
             )
             .foregroundStyle(by: stacked ? .value("Project", row.project) : .value("Project", metric.axisTitle))
+            .accessibilityLabel("\(row.project), \(Formatting.day(row.day))")
+            .accessibilityValue(metric == .hours
+                ? Formatting.duration(row.seconds)
+                : Formatting.money(cents: row.cents, currency: model.chartCurrency))
         }
         .chartYAxis {
             AxisMarks { value in

@@ -18,6 +18,7 @@ public enum CSVExport {
         from: Date,
         to: Date,
         profileId: Int64? = nil,
+        tag: String? = nil,
         now: Date = Date(),
         includeBreaks: Bool = true
     ) throws -> String {
@@ -39,6 +40,9 @@ public enum CSVExport {
         var rows: [(day: Date, profileName: String, order: Int, key: ProfileDay, fields: [String])] = []
 
         for entry in try store.entries(from: from, to: to, profileId: profileId) {
+            if let tag, !entry.tags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                continue
+            }
             let profile = try profile(entry.profileId)
 
             var project: Project?
@@ -82,7 +86,8 @@ public enum CSVExport {
 
         if includeBreaks {
             let deductions = try Reporting.breakDeductions(
-                store: store, from: from, to: to, profileId: profileId, now: now, calendar: calendar
+                store: store, from: from, to: to, profileId: profileId, tag: tag,
+                now: now, calendar: calendar
             )
             var lastRow: [ProfileDay: Int] = [:]
             for (index, row) in rows.enumerated() { lastRow[row.key] = index }

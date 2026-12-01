@@ -78,8 +78,8 @@ just uses that.
   see [UBL/Peppol](#ublpeppol)
 - **Expenses and mileage per client**, added to the invoice as their own lines,
   with an optional rate per kilometre — see [Expenses and mileage](#expenses-and-mileage)
-- **Quarterly VAT return** per rate, built from the same hours and expenses the
-  invoices show — see [VAT return](#vat-return)
+- **Quarterly VAT return** per rate and currency, built from the issued invoices
+  and credit notes — see [VAT return](#vat-return)
 - **Projects** with number and name, switchable from the menu bar mid-session
 - **Tags** *(optional)* — free-form labels on a block ("meeting", "admin",
   "research") beside the client and project hierarchy, with a tag breakdown and a
@@ -115,8 +115,8 @@ just uses that.
   date is fixed at issue so changing the payment term never moves old invoices
 - **Credit notes** — reverse an invoice that went wrong with its own number and a
   reference to the original — see [Invoices](#invoices)
-- **Email invoices** straight from the app over SMTP, with the PDF attached and
-  optionally the hours CSV
+- **Email invoices** straight from the app over SMTP, with the PDF attached,
+  optionally with the hours as extra pages and/or the hours CSV
 - **Optional running timer** next to the menu bar icon — the running block's
   elapsed time, ticking every second, so the clock is readable without opening
   the menu; off by default under **Settings → General**
@@ -286,10 +286,11 @@ options (General, Detection, Workday, Invoices, Updates) plus a **Manage** tab
 that lists every one of those windows with a button to open it, so it is clear
 where each thing is configured. The menu bar itself keeps
 the daily work — the status per client, Start/Pause/Stop, **Overview**,
-**Invoices** and **Settings** — and **Open Tickoala** opens the hub with the
-same status per client plus the way into every window. While a window is open
-Tickoala also takes a Dock icon and its own menu bar; close the last window and
-it becomes a pure menu bar app again.
+**Invoices** and **Settings** — and **Open Tickoala** opens the work window with
+four places: **Today**, **Hours**, **Customers** and **Invoicing** (documents,
+costs and the VAT return). Separate windows stay available for working side by
+side. While a window is open Tickoala also takes a Dock icon and its own menu bar;
+close the last window and it becomes a pure menu bar app again.
 
 Not sure what a network is called? Connect to it — the menu bar shows the current
 network and, if it isn't linked yet, offers to attach it to a client on the spot.
@@ -627,22 +628,25 @@ Tickoala keeps a quarterly VAT overview per rate, ready to copy into the
 Belastingdienst's form. It is a report, nothing more: no filing, no server.
 
 Open **VAT return** from the menu, step to the quarter with the arrows, and read
-the turnover and VAT per rate. The figures come from the same calculation an
-invoice uses: net hours × the client's rate, plus the billable expenses, with the
-client's VAT rate over the sum. A client with 0% (reverse charge) lands in a 0%
-line; a quarter without work shows nothing.
+the turnover and VAT per rate. The figures come from the invoices and credit notes
+actually issued in that quarter, each with the amounts and VAT rate frozen on the
+document itself. A client with 0% (reverse charge) lands in a 0% line; a quarter
+without issued documents shows nothing. Click a rate row to see the documents
+behind that total.
 
 A **credit note** is counted as negative turnover and negative VAT in the quarter
 it was issued, the way the Belastingdienst wants a correction booked. That also
 means a credit issued in a later quarter reduces that quarter, without reopening
 the quarter of the original invoice.
 
+Euro and dollar turnover are kept in separate totals; nothing is converted.
+
 ```bash
 tickoala vat --year 2026 --quarter 3
 ```
 
-> The return assumes euro clients. Amounts are shown as-is; a client invoicing in
-> dollars is not converted.
+> The return counts issued documents, not raw hours. Work that has not been
+> invoiced yet does not appear until its invoice is issued.
 
 ## Invoices
 
@@ -653,11 +657,13 @@ address, and for each one you can:
 
 - **Create PDF…** — a one-page A4 invoice: your details, the customer, the
   project lines with hours and rate, the automatic break deduction, subtotal,
-  VAT and the total.
+  VAT and the total. Tick **Include hours in PDF** to add the hour sheet as
+  extra pages behind the invoice.
 - **Export CSV…** — the same month's hours as a CSV, for your own bookkeeping.
 - **Approve & send** — emails the invoice PDF to the customer, after a
-  confirmation. Tick **Include hours CSV** to attach that month's hours as well;
-  you can set that as the default under **Settings → Invoices**.
+  confirmation. Tick **Include hours in PDF** to add the month's hours as extra
+  pages behind the invoice, and **Include hours CSV** to attach the hour sheet
+  as a separate file. Both defaults can be set under **Settings → Invoices**.
 
 The window is always available from the menu (**Invoices**, ⌘I), at any moment
 of the month. Opened that way it starts on the current month, so the hours
@@ -680,10 +686,16 @@ never hand the same number out twice. A four-digit year in the prefix follows th
 calendar, so `2026-` becomes `2027-` on its own; a prefix without a year is left
 alone.
 
+When a number is issued, the document and its hour sheet are frozen with it.
+Changing a rate, an address or the recorded hours afterwards does not rewrite what
+the customer received; PDF, UBL, resend and a credit all read that stored copy.
+Invoices from an older build only kept their number and total: the history marks
+them as reconstructed and leaves their stored history untouched.
+
 Below the customer list, **Invoice history** shows every invoice ever issued
-with its month, customer, number, total and issue date. Click a row to jump the
-window to that month, or use its **PDF**, **CSV** or **Resend** buttons to
-rebuild the document, export the hours or send the invoice again.
+with its month, customer, number, total and issue date. Click a row to open the
+document itself, with its lines, totals, payment state and last send result, or
+use **PDF**, **CSV** or **Resend** to save or send it again.
 
 When an invoice went out wrong, **Credit** makes the credit note that reverses it:
 the same customer and period with negative lines, its own number, and a reference

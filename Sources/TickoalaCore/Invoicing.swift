@@ -35,6 +35,8 @@ public struct InvoiceSettings: Equatable, Sendable, Codable {
     public var smtpUseTLS: Bool
     /// Attach the hour sheet (CSV) to the invoice email by default.
     public var attachHoursCSV: Bool
+    /// Add the hour sheet as extra pages behind the invoice PDF by default.
+    public var attachHoursPDF: Bool
     /// Attach the UBL/Peppol XML to the invoice email. On by default, so
     /// bookkeeping on the other side can import the invoice.
     public var attachUBL: Bool
@@ -61,6 +63,7 @@ public struct InvoiceSettings: Equatable, Sendable, Codable {
         smtpCcEmails: String = "",
         smtpUseTLS: Bool = true,
         attachHoursCSV: Bool = false,
+        attachHoursPDF: Bool = false,
         attachUBL: Bool = true
     ) {
         self.senderName = senderName
@@ -82,6 +85,7 @@ public struct InvoiceSettings: Equatable, Sendable, Codable {
         self.smtpCcEmails = smtpCcEmails
         self.smtpUseTLS = smtpUseTLS
         self.attachHoursCSV = attachHoursCSV
+        self.attachHoursPDF = attachHoursPDF
         self.attachUBL = attachUBL
     }
 
@@ -151,13 +155,14 @@ public struct InvoiceSettings: Equatable, Sendable, Codable {
         smtpCcEmails = try container.decodeIfPresent(String.self, forKey: .smtpCcEmails) ?? fallback.smtpCcEmails
         smtpUseTLS = try container.decodeIfPresent(Bool.self, forKey: .smtpUseTLS) ?? fallback.smtpUseTLS
         attachHoursCSV = try container.decodeIfPresent(Bool.self, forKey: .attachHoursCSV) ?? fallback.attachHoursCSV
+        attachHoursPDF = try container.decodeIfPresent(Bool.self, forKey: .attachHoursPDF) ?? fallback.attachHoursPDF
         attachUBL = try container.decodeIfPresent(Bool.self, forKey: .attachUBL) ?? fallback.attachUBL
     }
 }
 
 /// One line of the invoice: a project, the automatic break deduction, or an
 /// expense / mileage claim.
-public struct InvoiceLine: Equatable, Sendable {
+public struct InvoiceLine: Equatable, Sendable, Codable {
     public var label: String
     /// Recorded seconds; negative for the break deduction. Zero on an expense.
     public var seconds: TimeInterval
@@ -174,7 +179,7 @@ public struct InvoiceLine: Equatable, Sendable {
 }
 
 /// Everything the PDF and the CLI need, fully computed.
-public struct Invoice: Equatable, Sendable {
+public struct Invoice: Equatable, Sendable, Codable {
     public var number: String
     public var poNumber: String?
     public var sender: InvoiceSettings
@@ -198,6 +203,39 @@ public struct Invoice: Equatable, Sendable {
     public var isCredit: Bool = false
     /// The number of the invoice this credit note changes, when it is a credit.
     public var creditForNumber: String? = nil
+}
+
+/// What is frozen when an invoice is issued: the document itself and the hour
+/// sheet that belongs to it. PDF, UBL, resend and credit all read this copy, so a
+/// later rate, address or hour change cannot rewrite what the customer received.
+public struct IssuedInvoiceContent: Equatable, Sendable, Codable {
+    public var invoice: Invoice
+    /// `nil` on a credit note, and on documents issued before this was stored.
+    public var hours: InvoiceHours?
+
+    public init(invoice: Invoice, hours: InvoiceHours? = nil) {
+        self.invoice = invoice
+        self.hours = hours
+    }
+}
+
+/// The invoice before a number is allocated: the same figures the document will
+/// show, for the preview and for picking the customers to list. Computing a draft
+/// never writes anything.
+public struct InvoiceDraft: Sendable {
+    public var profile: Profile
+    public var period: DateRange
+    public var lines: [InvoiceLine]
+    public var grossSeconds: TimeInterval
+    public var netSeconds: TimeInterval
+    public var expensesCents: Int
+    public var subtotalCents: Int
+    public var vatRatePercent: Int
+    public var vatCents: Int
+    public var currency: Currency
+
+    public var totalCents: Int { subtotalCents + vatCents }
+    public var hasAmounts: Bool { subtotalCents != 0 || vatCents != 0 }
 }
 
 /// How much time one invoice covers. The month is the default; a week or two
@@ -336,15 +374,43 @@ public enum Invoicing {
         var sender: InvoiceSettings
         var period: DateRange
         var lines: [InvoiceLine]
+        var grossSeconds: TimeInterval
         var expensesCents: Int
         var subtotalCents: Int
         var vatCents: Int
         var netSeconds: TimeInterval
     }
 
-    /// Builds the invoice for one client and one period. The number is allocated
-    /// on first generation and reused afterwards, so the same period can never
-    /// produce a duplicate.
+    /// The same figures the document will show, without allocating a number or
+    /// writing anything. Used by the candidate list, the preview and the checks.
+    public static func draft(
+        store: Store,
+        profileId: Int64,
+        period: DateRange,
+        now: Date = Date(),
+        calendar: Calendar = Formatting.calendar
+    ) throws -> InvoiceDraft {
+        let computed = try compute(
+            store: store, profileId: profileId, period: period, now: now, calendar: calendar
+        )
+        return InvoiceDraft(
+            profile: computed.profile,
+            period: computed.period,
+            lines: computed.lines,
+            grossSeconds: computed.grossSeconds,
+            netSeconds: computed.netSeconds,
+            expensesCents: computed.expensesCents,
+            subtotalCents: computed.subtotalCents,
+            vatRatePercent: computed.profile.vatRatePercent,
+            vatCents: computed.vatCents,
+            currency: computed.profile.currency
+        )
+    }
+
+    /// Builds and issues the invoice for one client and one period. The number is
+    /// allocated on first generation; the document is frozen in the same
+    /// transaction and reused afterwards, so the same period can never produce a
+    /// duplicate and later data changes cannot rewrite it.
     public static func invoice(
         store: Store,
         profileId: Int64,
@@ -354,10 +420,27 @@ public enum Invoicing {
         now: Date = Date(),
         calendar: Calendar = Formatting.calendar
     ) throws -> Invoice {
+        // An already issued document wins over every current setting: a rate,
+        // address or hour change must not make the old invoice unreadable or
+        // different. Only the PO may still be filled in before sending.
+        if let number = try store.issuedInvoiceNumber(profileId: profileId, periodStart: period.start),
+           let stored = try store.issuedDocument(number: number) {
+            if let poNumber, poNumber != stored.invoice.poNumber {
+                return try store.updateInvoicePO(number: number, poNumber: poNumber)?.invoice
+                    ?? stored.invoice
+            }
+            return stored.invoice
+        }
         let computed = try compute(
             store: store, profileId: profileId, period: period, now: now, calendar: calendar
         )
-        let stored = try store.storeInvoice(
+        let missing = missingRequiredFields(profile: computed.profile, sender: computed.sender)
+        guard missing.isEmpty else {
+            throw TrackerError.invalidRange(
+                "cannot issue an invoice: fill in \(missing.joined(separator: ", ")) first"
+            )
+        }
+        return try store.storeInvoice(
             profileId: profileId,
             periodStart: computed.period.start,
             periodEnd: computed.period.end,
@@ -365,11 +448,17 @@ public enum Invoicing {
             issuedAt: issuedAt,
             totalCents: computed.subtotalCents + computed.vatCents,
             currency: computed.profile.currency
-        )
-        return assemble(
-            computed, number: stored.number, poNumber: stored.poNumber,
-            issuedAt: issuedAt, isCredit: false, creditFor: nil, calendar: calendar
-        )
+        ) { number in
+            let invoice = assemble(
+                computed, number: number, poNumber: poNumber,
+                issuedAt: issuedAt, isCredit: false, creditFor: nil, calendar: calendar
+            )
+            let hours = try? InvoiceHours.build(
+                store: store, profileId: profileId,
+                from: computed.period.start, to: computed.period.end, now: now, calendar: calendar
+            )
+            return IssuedInvoiceContent(invoice: invoice, hours: hours)
+        }.invoice
     }
 
     /// A fixed-fee invoice for a client and period, built from the retainer only:
@@ -384,6 +473,12 @@ public enum Invoicing {
         issuedAt: Date = Date(),
         calendar: Calendar = Formatting.calendar
     ) throws -> Invoice? {
+        // An issued document for this period stays exactly as it was, even if the
+        // retainer has since been changed or removed.
+        if let number = try store.issuedInvoiceNumber(profileId: profileId, periodStart: period.start),
+           let stored = try store.issuedDocument(number: number) {
+            return stored.invoice
+        }
         guard let profile = try store.profile(id: profileId),
               let retainer = try store.retainer(profileId: profileId), retainer.isSet,
               retainer.coversMonth(containing: period.start, calendar: calendar),
@@ -391,6 +486,12 @@ public enum Invoicing {
                 .contains(calendar.component(.month, from: period.start))
         else { return nil }
         let sender = try store.invoiceSettings()
+        let missing = missingRequiredFields(profile: profile, sender: sender)
+        guard missing.isEmpty else {
+            throw TrackerError.invalidRange(
+                "cannot issue an invoice: fill in \(missing.joined(separator: ", ")) first"
+            )
+        }
         let lines = [InvoiceLine(
             label: retainer.label,
             seconds: 0,
@@ -402,7 +503,7 @@ public enum Invoicing {
         )]
         let subtotal = retainer.amountCents
         let vat = Int((Double(subtotal) * Double(max(0, profile.vatRatePercent)) / 100).rounded())
-        let stored = try store.storeInvoice(
+        return try store.storeInvoice(
             profileId: profileId,
             periodStart: period.start,
             periodEnd: period.end,
@@ -410,28 +511,30 @@ public enum Invoicing {
             issuedAt: issuedAt,
             totalCents: subtotal + vat,
             currency: profile.currency
-        )
-        let dueAt = calendar.date(byAdding: .day, value: max(0, sender.paymentTermDays), to: issuedAt) ?? issuedAt
-        return Invoice(
-            number: stored.number,
-            poNumber: stored.poNumber,
-            sender: sender,
-            profile: profile,
-            periodStart: period.start,
-            periodEnd: period.end,
-            issuedAt: issuedAt,
-            dueAt: dueAt,
-            lines: lines,
-            netSeconds: 0,
-            expensesCents: 0,
-            subtotalCents: subtotal,
-            vatRatePercent: profile.vatRatePercent,
-            vatCents: vat,
-            totalCents: subtotal + vat,
-            currency: profile.currency,
-            isCredit: false,
-            creditForNumber: nil
-        )
+        ) { number in
+            let dueAt = calendar.date(byAdding: .day, value: max(0, sender.paymentTermDays), to: issuedAt) ?? issuedAt
+            let invoice = Invoice(
+                number: number,
+                poNumber: profile.poNumber,
+                sender: sender,
+                profile: profile,
+                periodStart: period.start,
+                periodEnd: period.end,
+                issuedAt: issuedAt,
+                dueAt: dueAt,
+                lines: lines,
+                netSeconds: 0,
+                expensesCents: 0,
+                subtotalCents: subtotal,
+                vatRatePercent: profile.vatRatePercent,
+                vatCents: vat,
+                totalCents: subtotal + vat,
+                currency: profile.currency,
+                isCredit: false,
+                creditForNumber: nil
+            )
+            return IssuedInvoiceContent(invoice: invoice)
+        }.invoice
     }
 
     /// The clients whose retainer should be billed for this period's month, in
@@ -454,7 +557,9 @@ public enum Invoicing {
     /// The credit note that reverses an issued invoice: the same customer and
     /// period, the same lines with a negative sign, its own number and a
     /// reference to the original. The Belastingdienst wants that reference on any
-    /// document that changes an earlier invoice, so it is kept and shown.
+    /// document that changes an earlier invoice, so it is kept and shown. When the
+    /// original's content was frozen, that copy is reversed exactly; only a
+    /// document from an older build is reconstructed from current data.
     public static func credit(
         store: Store,
         originalNumber: String,
@@ -465,33 +570,46 @@ public enum Invoicing {
         guard let original = try store.issuedInvoice(number: originalNumber), !original.isCredit else {
             throw TrackerError.invalidRange("unknown invoice: \(originalNumber)")
         }
-        let period = DateRange(start: original.periodStart, end: original.periodEnd)
-        let computed = try compute(
-            store: store, profileId: original.profileId, period: period, now: now, calendar: calendar
-        )
-        let stored = try store.storeInvoice(
+        let source: Invoice
+        if let stored = try store.issuedDocument(number: originalNumber) {
+            source = stored.invoice
+        } else {
+            let period = DateRange(start: original.periodStart, end: original.periodEnd)
+            let computed = try compute(
+                store: store, profileId: original.profileId, period: period, now: now, calendar: calendar
+            )
+            source = assemble(
+                computed, number: originalNumber, poNumber: original.poNumber,
+                issuedAt: original.issuedAt, isCredit: false, creditFor: nil, calendar: calendar
+            )
+        }
+        return try store.storeInvoice(
             profileId: original.profileId,
             periodStart: original.periodStart,
             periodEnd: original.periodEnd,
             poNumber: original.poNumber,
             issuedAt: issuedAt,
-            totalCents: -(computed.subtotalCents + computed.vatCents),
-            currency: computed.profile.currency,
+            totalCents: -source.totalCents,
+            currency: source.currency,
             creditFor: originalNumber
-        )
-        return assemble(
-            computed, number: stored.number, poNumber: stored.poNumber,
-            issuedAt: issuedAt, isCredit: true, creditFor: originalNumber, calendar: calendar
-        )
+        ) { number in
+            IssuedInvoiceContent(invoice: mirrored(
+                source, number: number, issuedAt: issuedAt, creditFor: originalNumber, calendar: calendar
+            ))
+        }.invoice
     }
 
-    /// Rebuilds a stored credit note for its PDF or UBL export. The figures come
-    /// from the credited period again, exactly as a rebuild of the original does.
+    /// Rebuilds a stored credit note for its PDF or UBL export. The frozen copy is
+    /// used when available; a document from an older build falls back to the
+    /// credited period's data.
     public static func restoredCredit(
         store: Store,
         credit: Store.IssuedInvoice,
         calendar: Calendar = Formatting.calendar
     ) throws -> Invoice {
+        if let stored = try store.issuedDocument(number: credit.number) {
+            return stored.invoice
+        }
         let period = DateRange(start: credit.periodStart, end: credit.periodEnd)
         let computed = try compute(
             store: store, profileId: credit.profileId, period: period,
@@ -501,6 +619,29 @@ public enum Invoicing {
             computed, number: credit.number, poNumber: credit.poNumber,
             issuedAt: credit.issuedAt, isCredit: true, creditFor: credit.creditForNumber, calendar: calendar
         )
+    }
+
+    /// The issued document for a number: the frozen copy when this build stored
+    /// one, otherwise a reconstruction from the current data. `nil` when the
+    /// number does not exist.
+    public static func document(store: Store, number: String) throws -> Invoice? {
+        if let stored = try store.issuedDocument(number: number) { return stored.invoice }
+        guard let row = try store.issuedInvoice(number: number) else { return nil }
+        if row.isCredit { return try restoredCredit(store: store, credit: row) }
+        let period = DateRange(start: row.periodStart, end: row.periodEnd)
+        let computed = try compute(
+            store: store, profileId: row.profileId, period: period,
+            now: row.issuedAt, calendar: Formatting.calendar
+        )
+        return assemble(
+            computed, number: row.number, poNumber: row.poNumber,
+            issuedAt: row.issuedAt, isCredit: false, creditFor: nil, calendar: Formatting.calendar
+        )
+    }
+
+    /// The frozen hour sheet behind a document, when it was stored.
+    public static func storedHours(store: Store, number: String) throws -> InvoiceHours? {
+        try store.issuedDocument(number: number)?.hours
     }
 
     private static func compute(
@@ -514,12 +655,6 @@ public enum Invoicing {
             throw TrackerError.unknownProfile(String(profileId))
         }
         let sender = try store.invoiceSettings()
-        let missing = missingRequiredFields(profile: profile, sender: sender)
-        guard missing.isEmpty else {
-            throw TrackerError.invalidRange(
-                "cannot issue an invoice: fill in \(missing.joined(separator: ", ")) first"
-            )
-        }
         let report = try Reporting.report(
             store: store,
             range: period,
@@ -644,6 +779,7 @@ public enum Invoicing {
             sender: sender,
             period: report.range,
             lines: lines,
+            grossSeconds: report.total,
             expensesCents: expensesTotal,
             subtotalCents: subtotal,
             vatCents: vat,
@@ -701,6 +837,38 @@ public enum Invoicing {
             quantity: line.quantity.map { -$0 },
             unit: line.unit,
             unitRateCents: line.unitRateCents
+        )
+    }
+
+    /// The mirror of a frozen invoice: every figure negative, a new number, its
+    /// own issue date and a reference to the original. Reversing the frozen copy
+    /// is what makes a credit always match what the customer received.
+    private static func mirrored(
+        _ original: Invoice,
+        number: String,
+        issuedAt: Date,
+        creditFor: String,
+        calendar: Calendar
+    ) -> Invoice {
+        Invoice(
+            number: number,
+            poNumber: original.poNumber,
+            sender: original.sender,
+            profile: original.profile,
+            periodStart: original.periodStart,
+            periodEnd: original.periodEnd,
+            issuedAt: issuedAt,
+            dueAt: issuedAt,
+            lines: original.lines.map(negated),
+            netSeconds: -original.netSeconds,
+            expensesCents: -original.expensesCents,
+            subtotalCents: -original.subtotalCents,
+            vatRatePercent: original.vatRatePercent,
+            vatCents: -original.vatCents,
+            totalCents: -original.totalCents,
+            currency: original.currency,
+            isCredit: true,
+            creditForNumber: creditFor
         )
     }
 }
@@ -814,19 +982,11 @@ extension Store {
         )
     }
 
-    /// What was stored for an issued invoice: its number, PO and sender details.
-    public struct StoredInvoice: Equatable, Sendable {
-        public var number: String
-        public var poNumber: String?
-        public var sender: InvoiceSettings
-        public var isCredit: Bool = false
-        public var creditForNumber: String? = nil
-    }
-
     /// Allocates the number for this client and period on the first call and
-    /// reuses it on every later call. New numbers skip any that already exist.
-    /// With `creditFor` set, a credit note is stored instead: it gets its own
-    /// number and only one credit per original invoice is allowed.
+    /// reuses it on every later call. The number, the row and the frozen document
+    /// are written in one transaction. With `creditFor` set, a credit note is
+    /// stored instead: it gets its own number and only one credit per original
+    /// invoice is allowed.
     @discardableResult
     public func storeInvoice(
         profileId: Int64,
@@ -836,72 +996,119 @@ extension Store {
         issuedAt: Date,
         totalCents: Int,
         currency: Currency,
-        creditFor: String? = nil
-    ) throws -> StoredInvoice {
+        creditFor: String? = nil,
+        build: (String) -> IssuedInvoiceContent
+    ) throws -> IssuedInvoiceContent {
         let start = Int64(periodStart.timeIntervalSince1970)
-        // The due date is fixed when the invoice is stored, so later changing the
-        // payment term does not move invoices that were already sent. A credit
-        // note has nothing to pay, so it falls due on its own issue day.
-        let term = creditFor == nil ? max(0, (try? invoiceSettings().paymentTermDays) ?? 30) : 0
-        let dueAt = Formatting.calendar.date(byAdding: .day, value: term, to: issuedAt) ?? issuedAt
-        // A credit never reuses the original's number; only a regular invoice
-        // reopens the one it already had for this period.
-        if creditFor == nil, let row = try database.query(
-            "SELECT * FROM invoices WHERE profile_id = ? AND period_start = ? AND is_credit = 0;",
-            [.int(profileId), .int(start)]
-        ).first, let number = row.string("number") {
-            let effectivePO = poNumber ?? row.string("po_number")
+        return try database.transaction {
+            // A credit never reuses the original's number; only a regular invoice
+            // reopens the one it already had for this period.
+            if creditFor == nil, let row = try database.query(
+                "SELECT * FROM invoices WHERE profile_id = ? AND period_start = ? AND is_credit = 0;",
+                [.int(profileId), .int(start)]
+            ).first, let number = row.string("number") {
+                if let stored = try issuedDocument(number: number) {
+                    // The document is frozen. Only the PO may still be filled in
+                    // or corrected before sending; amounts, dates and parties stay.
+                    let effectivePO = poNumber ?? stored.invoice.poNumber
+                    if effectivePO != stored.invoice.poNumber {
+                        var updated = stored
+                        updated.invoice.poNumber = effectivePO
+                        try database.run(
+                            "UPDATE invoices SET po_number = ?, content = ? WHERE id = ?;",
+                            [
+                                effectivePO.map { SQLValue.text($0) } ?? .null,
+                                encode(updated).map { SQLValue.text($0) } ?? .null,
+                                row.int("id").map { SQLValue.int($0) } ?? .null,
+                            ]
+                        )
+                        return updated
+                    }
+                    return stored
+                }
+                // An invoice from an older build kept only its number and total.
+                // Leave that history alone; return a reconstruction so the caller
+                // can still show the document. Only the PO may be filled in.
+                if let poNumber, poNumber != row.string("po_number") {
+                    try database.run(
+                        "UPDATE invoices SET po_number = ? WHERE id = ?;",
+                        [.text(poNumber), row.int("id").map { SQLValue.int($0) } ?? .null]
+                    )
+                }
+                return build(number)
+            }
+            if let creditFor, let existing = try creditNumber(creditFor: creditFor) {
+                throw TrackerError.invalidRange("invoice \(creditFor) already has credit note \(existing)")
+            }
+
+            // The year in the prefix follows the system clock, not the invoice's
+            // issue date, so rebuilding an old invoice never rewinds the year.
+            var settings = try invoiceSettings()
+            var number = settings.nextNumberText()
+            while try invoiceNumberExists(number) {
+                settings.nextInvoiceNumber += 1
+                number = settings.nextNumberText()
+            }
+            settings.nextInvoiceNumber += 1
+            try updateInvoiceSettings(settings)
+
+            let content = build(number)
+            let term = creditFor == nil ? max(0, settings.paymentTermDays) : 0
+            let dueAt = Formatting.calendar.date(byAdding: .day, value: term, to: issuedAt) ?? issuedAt
             try database.run(
-                "UPDATE invoices SET po_number = ?, total_cents = ?, currency = ?, issued_at = ?, due_at = ? WHERE id = ?;",
+                """
+                INSERT INTO invoices (profile_id, period_start, period_end, number, po_number, issued_at, due_at, total_cents, currency, is_credit, credit_for, content)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
                 [
-                    effectivePO.map { SQLValue.text($0) } ?? .null,
-                    .int(Int64(totalCents)),
-                    .text(currency.rawValue),
+                    .int(profileId),
+                    .int(start),
+                    .int(Int64(periodEnd.timeIntervalSince1970)),
+                    .text(number),
+                    poNumber.map { SQLValue.text($0) } ?? .null,
                     .int(Int64(issuedAt.timeIntervalSince1970)),
                     .int(Int64(dueAt.timeIntervalSince1970)),
-                    row.int("id").map { SQLValue.int($0) } ?? .null,
+                    .int(Int64(totalCents)),
+                    .text(currency.rawValue),
+                    .int(creditFor == nil ? 0 : 1),
+                    creditFor.map { SQLValue.text($0) } ?? .null,
+                    encode(content).map { SQLValue.text($0) } ?? .null,
                 ]
             )
-            return StoredInvoice(number: number, poNumber: effectivePO, sender: try invoiceSettings())
+            return content
         }
-        if let creditFor, let existing = try creditNumber(creditFor: creditFor) {
-            throw TrackerError.invalidRange("invoice \(creditFor) already has credit note \(existing)")
-        }
+    }
 
-        // The year in the prefix follows the system clock, not the invoice's
-        // issue date, so rebuilding an old invoice never rewinds the year.
-        var settings = try invoiceSettings()
-        var number = settings.nextNumberText()
-        while try invoiceNumberExists(number) {
-            settings.nextInvoiceNumber += 1
-            number = settings.nextNumberText()
-        }
-        settings.nextInvoiceNumber += 1
-        try updateInvoiceSettings(settings)
+    private func encode(_ content: IssuedInvoiceContent) -> String? {
+        (try? JSONEncoder().encode(content)).flatMap { String(data: $0, encoding: .utf8) }
+    }
 
+    /// Fills in or corrects the purchase-order reference on an issued document.
+    /// The row and the frozen copy move together; no amount changes.
+    @discardableResult
+    public func updateInvoicePO(number: String, poNumber: String?) throws -> IssuedInvoiceContent? {
+        guard var stored = try issuedDocument(number: number) else { return nil }
+        stored.invoice.poNumber = poNumber
         try database.run(
-            """
-            INSERT INTO invoices (profile_id, period_start, period_end, number, po_number, issued_at, due_at, total_cents, currency, is_credit, credit_for)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-            """,
+            "UPDATE invoices SET po_number = ?, content = ? WHERE number = ?;",
             [
-                .int(profileId),
-                .int(start),
-                .int(Int64(periodEnd.timeIntervalSince1970)),
-                .text(number),
                 poNumber.map { SQLValue.text($0) } ?? .null,
-                .int(Int64(issuedAt.timeIntervalSince1970)),
-                .int(Int64(dueAt.timeIntervalSince1970)),
-                .int(Int64(totalCents)),
-                .text(currency.rawValue),
-                .int(creditFor == nil ? 0 : 1),
-                creditFor.map { SQLValue.text($0) } ?? .null,
+                encode(stored).map { SQLValue.text($0) } ?? .null,
+                .text(number),
             ]
         )
-        return StoredInvoice(
-            number: number, poNumber: poNumber, sender: settings,
-            isCredit: creditFor != nil, creditForNumber: creditFor
-        )
+        return stored
+    }
+
+    /// The frozen document stored under this number, when this build issued it.
+    /// `nil` for invoices issued by an older build.
+    public func issuedDocument(number: String) throws -> IssuedInvoiceContent? {
+        guard let raw = try database.query(
+            "SELECT content FROM invoices WHERE number = ?;", [.text(number)]
+        ).first?.string("content"),
+        let data = raw.data(using: .utf8)
+        else { return nil }
+        return try? JSONDecoder().decode(IssuedInvoiceContent.self, from: data)
     }
 
     /// A stored invoice as the history list shows it, with the client's name.
@@ -925,6 +1132,14 @@ extension Store {
         public var dueAt: Date?
         /// When the customer paid. `nil` while the invoice is still open.
         public var paidAt: Date?
+        /// True when the document itself was frozen at issue. A row without it
+        /// comes from an older build and can only be reconstructed.
+        public var hasSnapshot: Bool = false
+        /// The last successful send, and the last error when it failed. Kept as
+        /// two separate facts, so a failed retry does not erase the fact that an
+        /// earlier copy did reach the customer.
+        public var sentAt: Date?
+        public var sendError: String?
 
         /// Has this invoice been paid? Credits are never "paid".
         public var isPaid: Bool { !isCredit && paidAt != nil }
@@ -954,7 +1169,8 @@ extension Store {
             """
             SELECT i.number, i.profile_id, p.name AS profile_name, i.period_start,
                    i.period_end, i.issued_at, i.due_at, i.paid_at, i.total_cents,
-                   i.currency, i.po_number, i.is_credit, i.credit_for
+                   i.currency, i.po_number, i.is_credit, i.credit_for,
+                   (i.content IS NOT NULL) AS has_snapshot, i.sent_at, i.send_error
             FROM invoices i JOIN profiles p ON p.id = i.profile_id
             ORDER BY i.period_start DESC, i.issued_at DESC, p.name COLLATE NOCASE ASC;
             """
@@ -971,7 +1187,8 @@ extension Store {
             """
             SELECT i.number, i.profile_id, p.name AS profile_name, i.period_start,
                    i.period_end, i.issued_at, i.due_at, i.paid_at, i.total_cents,
-                   i.currency, i.po_number, i.is_credit, i.credit_for
+                   i.currency, i.po_number, i.is_credit, i.credit_for,
+                   (i.content IS NOT NULL) AS has_snapshot, i.sent_at, i.send_error
             FROM invoices i JOIN profiles p ON p.id = i.profile_id
             WHERE i.number = ?;
             """,
@@ -1006,7 +1223,10 @@ extension Store {
             isCredit: row.bool("is_credit"),
             creditForNumber: row.string("credit_for"),
             dueAt: row.date("due_at"),
-            paidAt: row.date("paid_at")
+            paidAt: row.date("paid_at"),
+            hasSnapshot: row.bool("has_snapshot"),
+            sentAt: row.date("sent_at"),
+            sendError: row.string("send_error")
         )
     }
 
@@ -1051,5 +1271,30 @@ extension Store {
     /// a manual edit of the counter.
     public func invoiceNumberExists(_ number: String) throws -> Bool {
         try database.query("SELECT 1 FROM invoices WHERE number = ? LIMIT 1;", [.text(number)]).first != nil
+    }
+
+    /// Records the outcome of a send attempt. On success the time is stored and
+    /// the old error cleared; on failure the error is stored and the last
+    /// successful send stays visible.
+    public func recordInvoiceSend(number: String, at date: Date = Date(), error: String? = nil) throws {
+        if let error {
+            try database.run(
+                "UPDATE invoices SET send_error = ? WHERE number = ?;",
+                [.text(error), .text(number)]
+            )
+        } else {
+            try database.run(
+                "UPDATE invoices SET sent_at = ?, send_error = NULL WHERE number = ?;",
+                [.int(Int64(date.timeIntervalSince1970)), .text(number)]
+            )
+        }
+    }
+
+    /// Does this customer have any issued document? Such a customer may be
+    /// archived, but not deleted without losing the invoice history.
+    public func hasIssuedDocuments(profileId: Int64) throws -> Bool {
+        try database.query(
+            "SELECT 1 FROM invoices WHERE profile_id = ? LIMIT 1;", [.int(profileId)]
+        ).first != nil
     }
 }

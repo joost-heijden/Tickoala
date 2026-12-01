@@ -26,9 +26,9 @@ struct TickoalaApp: App {
         .menuBarExtraStyle(.menu)
 
         Window("Tickoala", id: "main") {
-            MainWindow(model: appDelegate.model)
+            WorkspaceWindow(model: appDelegate.model)
         }
-        .defaultSize(width: 620, height: 620)
+        .defaultSize(width: 1180, height: 760)
 
         Window("Settings", id: "settings") {
             SettingsWindow(model: appDelegate.model)
@@ -54,6 +54,11 @@ struct TickoalaApp: App {
             CustomersWindow(model: appDelegate.model)
         }
         .defaultSize(width: 820, height: 520)
+
+        Window("Customer", id: "customer-detail") {
+            CustomerDetailWindow(model: appDelegate.model)
+        }
+        .defaultSize(width: 720, height: 560)
 
         Window("Workday settings", id: "break-settings") {
             BreakWindow(model: appDelegate.model)

@@ -9,7 +9,7 @@ struct ProjectsWindow: View {
     @State private var showingAdd = false
 
     private var profileId: Int64? {
-        model.selectedCustomerId ?? model.profiles.first?.profile.id
+        model.projectsWindowProfileId ?? model.selectedCustomerId ?? model.profiles.first?.profile.id
     }
 
     var body: some View {
@@ -27,6 +27,11 @@ struct ProjectsWindow: View {
         }
         .frame(minWidth: 620, minHeight: 420)
         .tickoalaWindowBackground()
+        .onAppear {
+            if model.projectsWindowProfileId == nil {
+                model.projectsWindowProfileId = profileId
+            }
+        }
         .sheet(isPresented: $showingAdd) {
             if let profileId {
                 AddProjectSheet(model: model, profileId: profileId) { showingAdd = false }
@@ -38,7 +43,7 @@ struct ProjectsWindow: View {
         HStack {
             Picker("Customer", selection: Binding(
                 get: { profileId },
-                set: { model.selectedCustomerId = $0 }
+                set: { model.projectsWindowProfileId = $0 }
             )) {
                 ForEach(model.profiles, id: \.profile.id) { item in
                     Text(item.profile.name).tag(Int64?.some(item.profile.id))

@@ -84,6 +84,9 @@ struct HeatmapPane: View {
                             .help(seconds > 0
                                 ? "\(Self.dayName(day)) \(String(format: "%02d", hour)):00 — \(Formatting.duration(seconds))"
                                 : "")
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("\(Self.dayName(day)) \(String(format: "%02d", hour)):00")
+                            .accessibilityValue(seconds > 0 ? Formatting.duration(seconds) : "no work")
                     }
                 }
             }

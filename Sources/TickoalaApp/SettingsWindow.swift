@@ -206,15 +206,19 @@ private struct ManageSettings: View {
         let id: String
         let title: String
         let symbol: String
+        /// Which workspace tab this belongs to. When set, Open goes to the one
+        /// work window instead of opening yet another window.
+        var tab: String? = nil
+        var section: String? = nil
     }
 
     private let destinations: [Destination] = [
-        Destination(id: "customers", title: "Customers", symbol: "person.2"),
+        Destination(id: "customers", title: "Customers", symbol: "person.2", tab: "customers"),
         Destination(id: "projects", title: "Projects", symbol: "folder"),
-        Destination(id: "overview", title: "Overview and corrections", symbol: "calendar"),
-        Destination(id: "invoices", title: "Invoices", symbol: "doc.text"),
-        Destination(id: "expenses", title: "Expenses and mileage", symbol: "creditcard"),
-        Destination(id: "vat", title: "VAT return", symbol: "percent"),
+        Destination(id: "overview", title: "Overview and corrections", symbol: "calendar", tab: "hours"),
+        Destination(id: "invoices", title: "Invoices", symbol: "doc.text", tab: "invoicing", section: "documents"),
+        Destination(id: "expenses", title: "Expenses and mileage", symbol: "creditcard", tab: "invoicing", section: "costs"),
+        Destination(id: "vat", title: "VAT return", symbol: "percent", tab: "invoicing", section: "vat"),
     ]
 
     var body: some View {
@@ -232,7 +236,13 @@ private struct ManageSettings: View {
                             Spacer(minLength: 8)
                             Button("Open") {
                                 NSApp.activateForUI()
-                                openWindow(id: destination.id)
+                                if let tab = destination.tab {
+                                    model.requestedWorkspaceTab = tab
+                                    model.requestedInvoicingSection = destination.section
+                                    openWindow(id: "main")
+                                } else {
+                                    openWindow(id: destination.id)
+                                }
                             }
                         }
                     }

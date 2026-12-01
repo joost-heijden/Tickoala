@@ -283,6 +283,19 @@ enum Schema {
         ALTER TABLE retainers ADD COLUMN ends_at INTEGER;
         ALTER TABLE retainers ADD COLUMN recurrence TEXT NOT NULL DEFAULT 'monthly';
         """,
+        // The frozen document behind an issued number: the invoice and its hour
+        // sheet as JSON. NULL on rows issued before this column existed; those are
+        // reconstructed from current data and visibly marked as such.
+        """
+        ALTER TABLE invoices ADD COLUMN content TEXT;
+        """,
+
+        // The last attempt to send the document, so a failed delivery stays
+        // visible and can be retried instead of disappearing with the window.
+        """
+        ALTER TABLE invoices ADD COLUMN sent_at INTEGER;
+        ALTER TABLE invoices ADD COLUMN send_error TEXT;
+        """,
     ]
 
     static func migrate(_ database: Database) throws {

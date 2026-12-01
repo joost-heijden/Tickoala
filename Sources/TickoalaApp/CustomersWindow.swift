@@ -8,13 +8,14 @@ import TickoalaCore
 struct CustomersWindow: View {
     @ObservedObject var model: AppModel
     @State private var showingAdd = false
+    @State private var showArchived = false
 
     var body: some View {
         NavigationSplitView {
             customerList
                 .navigationSplitViewColumnWidth(min: 200, ideal: 240)
         } detail: {
-            if let customer = model.selectedCustomer {
+            if let customer = model.managedCustomer {
                 CustomerForm(model: model, profile: customer)
                     .id(customer.id)
                     .navigationTitle(customer.name)
@@ -28,34 +29,50 @@ struct CustomersWindow: View {
         .sheet(isPresented: $showingAdd) {
             AddCustomerSheet(model: model) { showingAdd = false }
         }
+        .onAppear {
+            if model.wantsNewCustomerForm {
+                model.wantsNewCustomerForm = false
+                showingAdd = true
+            }
+        }
     }
 
     private var customerList: some View {
         List(selection: $model.selectedCustomerId) {
-            ForEach(model.profiles, id: \.profile.id) { item in
+            ForEach(visibleProfiles, id: \.id) { profile in
                 HStack(spacing: 8) {
                     Image(systemName: "person.crop.circle")
                         .foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(item.profile.name)
-                        Text(item.profile.hasHourlyRate
-                             ? "\(Formatting.money(cents: item.profile.hourlyRateCents, currency: item.profile.currency)) per hour"
+                        Text(profile.name)
+                        Text(profile.hasHourlyRate
+                             ? "\(Formatting.money(cents: profile.hourlyRateCents, currency: profile.currency)) per hour"
                              : "no hourly rate")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if !item.profile.active {
-                        Text("inactive")
+                    if !profile.active {
+                        Text("archived")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
-                .tag(Int64?.some(item.profile.id))
+                .tag(Int64?.some(profile.id))
             }
         }
         .scrollContentBackground(.hidden)
         .background(Color(nsColor: .tickoalaWindow))
+        .safeAreaInset(edge: .top) {
+            Picker("", selection: $showArchived) {
+                Text("Active").tag(false)
+                Text("Archived").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(8)
+            .background(.bar)
+        }
         .safeAreaInset(edge: .bottom) {
             HStack {
                 Button {
@@ -68,6 +85,12 @@ struct CustomersWindow: View {
             .padding(8)
             .background(.bar)
         }
+    }
+
+    /// Active customers in the timer; archived ones stay findable here so they
+    /// can be reviewed and reactivated.
+    private var visibleProfiles: [Profile] {
+        model.allProfiles.filter { $0.active != showArchived }
     }
 
     private var emptyState: some View {
@@ -88,6 +111,7 @@ struct CustomersWindow: View {
 private struct CustomerForm: View {
     @ObservedObject var model: AppModel
     let profile: Profile
+    @Environment(\.openWindow) private var openWindow
 
     @State private var name = ""
     @State private var rateText = ""
@@ -123,6 +147,28 @@ private struct CustomerForm: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                if !profile.active {
+                    HStack {
+                        Text("This customer is archived. It stays out of the timer, but its history is kept.")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Reactivate") {
+                            model.setCustomerActive(id: profile.id, active: true)
+                            active = true
+                        }
+                    }
+                    .padding(10)
+                    .background(Color.gray.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                }
+                HStack {
+                    Spacer()
+                    Button("Open in a separate window") {
+                        model.detachedCustomerId = profile.id
+                        NSApp.activateForUI()
+                        openWindow(id: "customer-detail")
+                    }
+                    .controlSize(.small)
+                }
                 FormSection(title: "Customer") {
                     FormField(label: "Name") {
                         TextField("", text: $name)
@@ -628,11 +674,11 @@ private struct AddCustomerSheet: View {
                         .multilineTextAlignment(.leading)
                 }
                 FormFieldStacked(label: "Wi-Fi networks") {
-                    TextField("", text: $contexts, prompt: Text("e.g. Acme-Guest, Acme-Staff"))
+                    TextField("", text: $contexts, prompt: Text("optional, e.g. Acme-Guest, Acme-Staff"))
                         .textFieldStyle(.roundedBorder)
                         .multilineTextAlignment(.leading)
                 }
-                Text("Separate multiple networks with a comma.")
+                Text("Separate multiple networks with a comma. Leave empty to start this customer by hand and link a network or location later.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 FormField(label: "Hourly rate") {
@@ -692,8 +738,7 @@ private struct AddCustomerSheet: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty
-                          || contexts.trimmingCharacters(in: .whitespaces).isEmpty)
+                .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
 
                 Button("Cancel", role: .cancel) { onClose() }
                 Spacer()
@@ -701,5 +746,29 @@ private struct AddCustomerSheet: View {
         }
         .padding(16)
         .frame(width: 480)
+    }
+}
+
+/// A customer in its own window, so one can be edited while another customer is
+/// open in the main list. It reads `detachedCustomerId` rather than the shared
+/// list selection.
+struct CustomerDetailWindow: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        if let id = model.detachedCustomerId,
+           let customer = model.allProfiles.first(where: { $0.id == id }) {
+            CustomerForm(model: model, profile: customer)
+                .id(customer.id)
+                .navigationTitle(customer.name)
+                .frame(minWidth: 680, minHeight: 460)
+                .tickoalaWindowBackground()
+        } else {
+            VStack(spacing: 8) {
+                Text("Choose a customer in the Customers window.")
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 480, height: 320)
+        }
     }
 }

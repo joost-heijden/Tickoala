@@ -106,6 +106,34 @@ func tagChecks() {
             expectEqual(admin?.total, 3600)
         }
 
+        test("a tag filter narrows the report and the export the same way") {
+            let fixture = try Fixture()
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: nil,
+                startedAt: at("2026-01-05 09:00"), endedAt: at("2026-01-05 11:00"),
+                tags: ["meeting"], status: .completed, source: .manual, note: nil
+            )
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: nil,
+                startedAt: at("2026-01-05 11:00"), endedAt: at("2026-01-05 12:00"),
+                tags: ["admin"], status: .completed, source: .manual, note: nil
+            )
+            let report = try Reporting.report(
+                store: fixture.store, period: .day, containing: at("2026-01-05 12:00"),
+                tag: "meeting"
+            )
+            expectEqual(report.total, 2 * 3600, "the filtered report counts only meeting")
+            expectEqual(report.byTag.map(\.label), ["meeting"])
+            let csv = try CSVExport.export(
+                store: fixture.store, from: at("2026-01-05"), to: at("2026-01-06"),
+                tag: "meeting"
+            )
+            let rows = csv.split(separator: "\n").map(String.init)
+            expectEqual(rows.count, 2, "header and one matching block")
+            expect(rows[1].contains("meeting"))
+            expect(!csv.contains("admin"), "the hidden block stays out of the export")
+        }
+
         test("the tags setting round-trips and defaults to off") {
             let fixture = try Fixture()
             expectEqual(try fixture.store.settings().tagsEnabled, false)

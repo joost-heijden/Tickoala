@@ -36,7 +36,7 @@ struct OverviewWindow: View {
     }
 
     var body: some View {
-        HSplitView {
+        HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 toolbar
                 Divider()
@@ -49,9 +49,10 @@ struct OverviewWindow: View {
                 Divider()
                 footer
             }
-            .frame(minWidth: 620)
+            .frame(minWidth: 560, maxWidth: .infinity)
 
             if let selection, let row = model.overviewEntries.first(where: { $0.id == selection }) {
+                Divider()
                 EntryEditor(
                     model: model,
                     row: row,
@@ -59,19 +60,12 @@ struct OverviewWindow: View {
                 )
                     .id(row.id)
                     .frame(minWidth: 280, maxWidth: 360)
-            } else {
-                VStack {
-                    Text("Choose a block to correct it.")
-                        .foregroundStyle(.secondary)
-                        .padding()
-                    Spacer()
-                }
-                .frame(minWidth: 280, maxWidth: 360)
             }
         }
-        // The control row needs ~700 for the table pane plus the editor's 360;
-        // below this the toolbar clips and the Date column scrolls out of sight.
-        .frame(minWidth: 1060, minHeight: 460)
+        // The correction pane only takes space when a block is selected, so the
+        // table, chart and heatmap get the full width the rest of the time. The
+        // window can shrink to the table plus its controls.
+        .frame(minWidth: 720, minHeight: 460)
         .tickoalaWindowBackground()
         // A disappeared block (different period, deleted) must not stay selected;
         // otherwise the form points at something that no longer exists.

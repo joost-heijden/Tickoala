@@ -103,9 +103,11 @@ struct MainWindow: View {
         if !starts.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Start again").font(.headline)
-                HStack(spacing: 8) {
-                    ForEach(starts.prefix(8)) { start in
-                        quickStartButton(start)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(starts.prefix(8)) { start in
+                            quickStartButton(start)
+                        }
                     }
                 }
             }

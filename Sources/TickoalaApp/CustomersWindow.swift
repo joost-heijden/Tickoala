@@ -23,8 +23,9 @@ struct CustomersWindow: View {
                 emptyState
             }
         }
-        // Narrower and the rate row's trailing label wraps one character per line.
-        .frame(minWidth: 820, minHeight: 460)
+        // The list and one form side by side; the form scrolls on its own, so the
+        // window can stay narrow.
+        .frame(minWidth: 720, minHeight: 460)
         .tickoalaWindowBackground()
         .sheet(isPresented: $showingAdd) {
             AddCustomerSheet(model: model) { showingAdd = false }

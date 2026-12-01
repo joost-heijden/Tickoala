@@ -41,9 +41,9 @@ struct WorkspaceWindow: View {
             sidebar
                 .frame(minWidth: 170, idealWidth: 190, maxWidth: 240)
             content
-                .frame(minWidth: 900, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(minWidth: 700, maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 1080, minHeight: 620)
+        .frame(minWidth: 900, minHeight: 560)
         .tickoalaWindowBackground()
         .onAppear(perform: applyRequestedTab)
         .onChange(of: model.requestedWorkspaceTab) { _ in applyRequestedTab() }

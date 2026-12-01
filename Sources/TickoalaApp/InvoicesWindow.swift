@@ -46,7 +46,7 @@ struct InvoicesWindow: View {
         }
         // Narrower and the history row is wider than the pane, clipping its left
         // — including the paid checkbox, which then cannot be clicked at all.
-        .frame(minWidth: 920, minHeight: 480)
+        .frame(minWidth: 840, minHeight: 480)
         .tickoalaWindowBackground()
         .onAppear(perform: loadFields)
         .onAppear(perform: openFocusedInvoiceIfNeeded)
@@ -263,16 +263,19 @@ struct InvoicesWindow: View {
                             if sendingId == invoice.profileId {
                                 ProgressView().controlSize(.small)
                             }
-                            Button("PDF") { saveHistoryPDF(invoice) }
-                            Button("UBL") { saveHistoryUBL(invoice) }
-                            if !invoice.isCredit {
-                                Button("CSV") { exportHistoryCSV(invoice) }
-                            }
                             Button("Resend") { resend(invoice) }
                             if !invoice.isCredit {
                                 Button("Credit") { creditTarget = invoice }
                                     .help("Create a credit note that reverses this invoice")
                             }
+                            Menu("Export") {
+                                Button("PDF") { saveHistoryPDF(invoice) }
+                                Button("UBL") { saveHistoryUBL(invoice) }
+                                if !invoice.isCredit {
+                                    Button("CSV") { exportHistoryCSV(invoice) }
+                                }
+                            }
+                            .fixedSize()
                             Button {
                                 deleteTarget = invoice
                             } label: {
@@ -360,12 +363,15 @@ struct InvoicesWindow: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button("Create PDF") { createPDF(candidate) }
-                        .disabled(!missing.isEmpty)
-                    Button("Export UBL") { exportUBL(candidate) }
-                        .disabled(!missing.isEmpty)
-                        .help("Peppol/UBL invoice for your bookkeeping")
-                    Button("Export CSV") { exportCSV(candidate) }
+                    Menu("Export") {
+                        Button("Invoice PDF") { createPDF(candidate) }
+                            .disabled(!missing.isEmpty)
+                        Button("UBL/Peppol XML") { exportUBL(candidate) }
+                            .disabled(!missing.isEmpty)
+                        Divider()
+                        Button("Hours CSV") { exportCSV(candidate) }
+                    }
+                    .fixedSize()
                     Spacer()
                     VStack(alignment: .leading, spacing: 2) {
                         Toggle("Include hours in PDF", isOn: hoursPDFBinding(candidate))

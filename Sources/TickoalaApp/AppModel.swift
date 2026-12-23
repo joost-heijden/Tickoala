@@ -282,6 +282,7 @@ final class AppModel: ObservableObject {
         var tags: String
         var projectId: Int64?
         var kind: EntryKind
+        var billable: Bool = true
         var hasBreak: Bool
         var pauseStart: Date
         var pauseEnd: Date
@@ -345,6 +346,19 @@ final class AppModel: ObservableObject {
 
     /// A stretch of idle time on a running block, waiting for the user to say
     /// whether it counts as work.
+    /// Where a temporary switch came from, shown as a one-click "Continue
+    /// with…" offer once the other timer has stopped.
+    struct TemporarySuggestion: Equatable, Identifiable {
+        var fromProfileId: Int64
+        var fromProjectId: Int64?
+        var toProfileId: Int64
+        var fromName: String
+        var fromProjectLabel: String
+
+        var id: Int64 { fromProfileId }
+        var label: String { "\(fromName) · \(fromProjectLabel)" }
+    }
+
     struct PendingIdle: Equatable {
         var entryId: Int64
         var profileId: Int64
@@ -700,6 +714,8 @@ final class AppModel: ObservableObject {
                     merged.profiles[index].monthTotal = cached.monthTotal
                     merged.profiles[index].todayBreak = cached.todayBreak
                     merged.profiles[index].weekBreak = cached.weekBreak
+                    merged.profiles[index].includedSeconds = cached.includedSeconds
+                    merged.profiles[index].includedUsedSeconds = cached.includedUsedSeconds
                 }
             }
             status = merged
@@ -1044,6 +1060,61 @@ final class AppModel: ObservableObject {
 
     func retainer(for profileId: Int64) -> Retainer? {
         try? tracker?.store.retainer(profileId: profileId)
+    }
+
+    /// The interrupted work from the last temporary switch. Only offered once
+    /// the other client's timer has stopped, so "Continue with…" can start it.
+    var temporarySuggestion: TemporarySuggestion? {
+        guard let tracker,
+              let item = try? tracker.store.temporarySwitch(),
+              (try? tracker.store.runningEntries().isEmpty) == true,
+              let from = try? tracker.store.profile(id: item.fromProfileId),
+              from.active,
+              (try? tracker.store.profile(id: item.toProfileId)) != nil else { return nil }
+        let project: Project? = item.fromProjectId.flatMap { try? tracker.store.project(id: $0) }
+        if item.fromProjectId != nil, project == nil { return nil }
+        return TemporarySuggestion(
+            fromProfileId: item.fromProfileId,
+            fromProjectId: item.fromProjectId,
+            toProfileId: item.toProfileId,
+            fromName: from.name,
+            fromProjectLabel: project?.label ?? "(no project)"
+        )
+    }
+
+    func updateAgreement(profileId: Int64, includedMinutesPerMonth: Int, startedAt: Date?) {
+        guard let tracker else { return }
+        do {
+            try tracker.store.updateAgreement(
+                profileId: profileId, includedMinutesPerMonth: includedMinutesPerMonth, startedAt: startedAt
+            )
+            refreshSoon()
+        } catch {
+            errorMessage = "\(error)"
+        }
+    }
+
+    func setRateChange(profileId: Int64, hourlyRateCents: Int, effectiveFrom: Date) {
+        guard let tracker else { return }
+        do {
+            try tracker.store.setRateChange(
+                profileId: profileId, hourlyRateCents: hourlyRateCents, effectiveFrom: effectiveFrom
+            )
+            refreshSoon()
+        } catch {
+            errorMessage = "\(error)"
+        }
+    }
+
+    func rateChanges(for profileId: Int64) -> [RateChange] {
+        (try? tracker?.store.rateChanges(profileId: profileId)) ?? []
+    }
+
+    func effectiveRateCents(profileId: Int64, on date: Date) -> Int {
+        guard let tracker,
+              let profile = try? tracker.store.profile(id: profileId) else { return 0 }
+        let changes = (try? tracker.store.rateChanges(profileId: profileId)) ?? []
+        return profile.effectiveRateCents(on: date, changes: changes)
     }
 
     func addNonWorkingDay(_ date: Date, label: String, kind: NonWorkingKind) {
@@ -1773,6 +1844,104 @@ final class AppModel: ObservableObject {
         perform { try $0.stop(profileId: profileId) }
     }
 
+    func startTemporary(profileId: Int64, projectId: Int64? = nil) {
+        pendingWifiProjectSelection = nil
+        guard let tracker else { return }
+        do {
+            _ = try tracker.startTemporary(profileId: profileId, projectId: projectId)
+            selectedCustomerId = profileId
+            refresh()
+        } catch {
+            errorMessage = "\(error)"
+        }
+    }
+
+    func resumeTemporary() {
+        pendingWifiProjectSelection = nil
+        guard let tracker else { return }
+        do {
+            guard let entry = try tracker.resumeTemporary() else {
+                refresh()
+                return
+            }
+            selectedCustomerId = entry.profileId
+            refresh()
+        } catch {
+            errorMessage = "\(error)"
+        }
+    }
+
+    func dismissTemporarySuggestion() {
+        guard let tracker else { return }
+        try? tracker.store.clearTemporarySwitch()
+        refresh()
+    }
+
+    func reassignPreview(
+        entryId: Int64,
+        toProfileId: Int64,
+        toProjectId: Int64?,
+        splitAt: Date,
+        now: Date = Date()
+    ) -> ReassignPreview? {
+        guard let tracker else { return nil }
+        do {
+            return try tracker.previewReassign(
+                entryId: entryId, toProfileId: toProfileId, toProjectId: toProjectId,
+                splitAt: splitAt, now: now
+            )
+        } catch {
+            errorMessage = "\(error)"
+            return nil
+        }
+    }
+
+    @discardableResult
+    func confirmReassign(
+        entryId: Int64,
+        toProfileId: Int64,
+        toProjectId: Int64?,
+        splitAt: Date,
+        now: Date = Date()
+    ) -> ReassignResult? {
+        guard let tracker else { return nil }
+        do {
+            let previous = try tracker.store.entry(id: entryId)
+            let result = try tracker.reassignRunning(
+                entryId: entryId, toProfileId: toProfileId, toProjectId: toProjectId,
+                splitAt: splitAt, now: now
+            )
+            if let previous {
+                record("Reassign time",
+                    perform: { [weak self] in
+                        guard let store = self?.tracker?.store else { return }
+                        try? store.deleteEntry(id: result.moved.id)
+                        try? store.deleteEntry(id: result.continuing.id)
+                        try? store.updateEntry(
+                            id: result.original.id,
+                            projectId: .some(previous.projectId),
+                            startedAt: previous.startedAt,
+                            endedAt: .some(previous.endedAt),
+                            idleSeconds: previous.idleSeconds,
+                            status: previous.status
+                        )
+                    },
+                    revert: { [weak self] in
+                        guard let tracker = self?.tracker else { return }
+                        _ = try? tracker.reassignRunning(
+                            entryId: entryId, toProfileId: toProfileId, toProjectId: toProjectId,
+                            splitAt: splitAt, now: now
+                        )
+                    })
+            }
+            refresh()
+            return result
+        } catch {
+            errorMessage = "\(error)"
+            return nil
+        }
+    }
+
     func clearAttention(profileId: Int64) {
         perform { try $0.clearAttention(profileId: profileId) }
     }
@@ -1827,12 +1996,22 @@ final class AppModel: ObservableObject {
                     }
                 }
                 let base = try entry.projectId.flatMap { try tracker.store.project(id: $0) }?.label ?? "(no project)"
-                let projectLabel = entry.kind == .work ? base : "\(base) · \(entry.kind.label)"
+                var projectLabel = entry.kind == .work ? base : "\(base) · \(entry.kind.label)"
+                if !entry.billable, entry.kind != .pause { projectLabel += " · not billed" }
+                let rateCents: Int
+                if !entry.billable || entry.kind == .pause {
+                    rateCents = 0
+                } else if entry.kind == .work {
+                    let changes = (try? tracker.store.rateChanges(profileId: entry.profileId)) ?? []
+                    rateCents = profile?.effectiveRateCents(on: entry.startedAt, changes: changes) ?? 0
+                } else {
+                    rateCents = profile?.rateCents(for: entry.kind) ?? 0
+                }
                 return EntryRow(
                     entry: entry,
                     profileName: profile?.name ?? "?",
                     projectLabel: projectLabel,
-                    hourlyRateCents: profile?.rateCents(for: entry.kind) ?? 0,
+                    hourlyRateCents: rateCents,
                     currency: profile?.currency ?? .eur,
                     breakDisplay: breakDisplay,
                     breakIsAutomatic: breakIsAutomatic,
@@ -1875,6 +2054,7 @@ final class AppModel: ObservableObject {
         let calendar = Formatting.calendar
         var projectCache: [Int64: String] = [:]
         var profileCache: [Int64: Profile] = [:]
+        let rateChanges = try store.allRateChanges()
         // Work seconds per client and day, the base for the automatic deduction.
         var workDayTotal: [ProfileDay: TimeInterval] = [:]
         for entry in entries where entry.kind == .work {
@@ -1883,7 +2063,7 @@ final class AppModel: ObservableObject {
         }
         struct Key: Hashable { var label: String; var currency: Currency }
         var grouped: [Date: [Key: (seconds: TimeInterval, cents: Int)]] = [:]
-        for entry in entries {
+        for entry in entries where entry.kind != .pause {
             let day = calendar.startOfDay(for: entry.startedAt)
             let profile: Profile?
             if let cached = profileCache[entry.profileId] {
@@ -1915,9 +2095,12 @@ final class AppModel: ObservableObject {
             }
             let currency = profile?.currency ?? .eur
             let cents: Int
-            if let profile {
+            if let profile, entry.billable {
                 if entry.kind == .work {
-                    cents = profile.amountCents(for: seconds)
+                    let rate = profile.effectiveRateCents(
+                        on: entry.startedAt, changes: rateChanges[entry.profileId] ?? []
+                    )
+                    cents = profile.amountCents(for: seconds, rateCents: rate)
                 } else if entry.kind == .travel {
                     cents = profile.amountCents(for: seconds, rateCents: profile.rateCents(for: .travel))
                 } else {
@@ -2000,7 +2183,8 @@ final class AppModel: ObservableObject {
         note: String,
         tags: [String]? = nil,
         status: EntryStatus,
-        kind: EntryKind = .work
+        kind: EntryKind = .work,
+        billable: Bool = true
     ) {
         guard let tracker else { return }
         let start = Formatting.minute(start)
@@ -2021,6 +2205,7 @@ final class AppModel: ObservableObject {
                 tags: tags,
                 status: status,
                 kind: kind,
+                billable: billable,
                 note: .some(note.isEmpty ? nil : note)
             )
             // The store validates that the break falls within the block.
@@ -2042,6 +2227,7 @@ final class AppModel: ObservableObject {
                             tags: previous.tags,
                             status: previous.status,
                             kind: previous.kind,
+                            billable: previous.billable,
                             note: .some(previous.note)
                         )
                     },
@@ -2056,6 +2242,7 @@ final class AppModel: ObservableObject {
                             tags: tags,
                             status: status,
                             kind: kind,
+                            billable: billable,
                             note: .some(note.isEmpty ? nil : note)
                         )
                     })
@@ -2076,7 +2263,7 @@ final class AppModel: ObservableObject {
             end: entry.endedAt?.addingTimeInterval(delta),
             breakStart: entry.breakStartedAt?.addingTimeInterval(delta),
             breakEnd: entry.breakEndedAt?.addingTimeInterval(delta),
-            note: entry.note ?? "", status: entry.status, kind: entry.kind
+            note: entry.note ?? "", status: entry.status, kind: entry.kind, billable: entry.billable
         )
     }
 
@@ -2092,7 +2279,7 @@ final class AppModel: ObservableObject {
             id: id, projectId: entry.projectId,
             start: entry.startedAt, end: newEnd,
             breakStart: entry.breakStartedAt, breakEnd: entry.breakEndedAt,
-            note: entry.note ?? "", status: entry.status, kind: entry.kind
+            note: entry.note ?? "", status: entry.status, kind: entry.kind, billable: entry.billable
         )
     }
 
@@ -2106,7 +2293,8 @@ final class AppModel: ObservableObject {
         breakEnd: Date? = nil,
         note: String,
         tags: [String] = [],
-        kind: EntryKind = .work
+        kind: EntryKind = .work,
+        billable: Bool = true
     ) -> Int64? {
         guard let tracker else { return nil }
         let start = Formatting.minute(start)
@@ -2126,7 +2314,8 @@ final class AppModel: ObservableObject {
             let entry = try tracker.store.createEntry(
                 profileId: profileId, projectId: projectId, startedAt: start, endedAt: end,
                 breakStartedAt: breakStart, breakEndedAt: breakEnd,
-                tags: tags, status: .completed, source: .manual, kind: kind, note: note.isEmpty ? nil : note
+                tags: tags, status: .completed, source: .manual, kind: kind, billable: billable,
+                note: note.isEmpty ? nil : note
             )
             record("Add block",
                 perform: { [weak self] in
@@ -2144,6 +2333,7 @@ final class AppModel: ObservableObject {
                         status: entry.status,
                         source: entry.source,
                         kind: entry.kind,
+                        billable: entry.billable,
                         note: entry.note
                     )
                 })
@@ -2196,6 +2386,8 @@ final class AppModel: ObservableObject {
                             tags: previous.tags,
                             status: previous.status,
                             source: previous.source,
+                            kind: previous.kind,
+                            billable: previous.billable,
                             note: previous.note
                         ).id
                     },
@@ -2264,6 +2456,8 @@ final class AppModel: ObservableObject {
     @Published var invoiceDraftAttachHoursPDF: [String: Bool] = [:] { didSet { persistInvoiceDrafts() } }
     private static let invoiceDraftsKey = "invoice-drafts"
     /// The workspace tab a route asked for. The workspace consumes it.
+    @Published var showReassignSheet = false
+    @Published var requestedEntryId: Int64?
     @Published var requestedWorkspaceTab: String?
     /// The settings tab a route asked for, consumed by the settings pane.
     @Published var requestedSettingsTab: String?
@@ -2414,6 +2608,16 @@ final class AppModel: ObservableObject {
         return result.sorted { $0.profile.name.localizedCaseInsensitiveCompare($1.profile.name) == .orderedAscending }
     }
 
+    /// The live draft behind one candidate, with the per-project breakdown.
+    func currentInvoiceDraft(for candidate: InvoiceCandidate) -> InvoiceDraft? {
+        guard let tracker else { return nil }
+        return try? Invoicing.draft(
+            store: tracker.store,
+            profileId: candidate.profile.id,
+            period: DateRange(start: candidate.periodStart, end: candidate.periodEnd)
+        )
+    }
+
     /// Every invoice issued so far, for the history list.
     func issuedInvoices() -> [Store.IssuedInvoice] {
         (try? tracker?.store.issuedInvoices()) ?? []
@@ -2479,6 +2683,89 @@ final class AppModel: ObservableObject {
             return try Invoicing.invoice(
                 store: tracker.store, profileId: profileId, period: period, poNumber: poNumber
             )
+        } catch {
+            errorMessage = "\(error)"
+            return nil
+        }
+    }
+
+    /// A concept document with "CONCEPT" as its number. Nothing is stored and
+    /// no invoice number is allocated.
+    func makeConceptInvoice(profileId: Int64, period: DateRange, poNumber: String?) -> Invoice? {
+        guard let tracker else { return nil }
+        do {
+            return try Invoicing.previewDocument(
+                store: tracker.store, profileId: profileId, period: period, poNumber: poNumber
+            )
+        } catch {
+            errorMessage = "\(error)"
+            return nil
+        }
+    }
+
+    /// Opens the blocks behind a project line in Hours, with the customer and
+    /// period selected and the first block highlighted.
+    func openInvoiceBreakdown(
+        profileId: Int64,
+        period: DateRange,
+        entryIds: [Int64]
+    ) {
+        guard let tracker, !entryIds.isEmpty else { return }
+        let first = entryIds.first.flatMap { try? tracker.store.entry(id: $0) }
+        let kind = InvoicePeriodKind.matching(start: period.start, end: period.end)
+        profileFilter = profileId
+        tagFilter = nil
+        switch kind {
+        case .month:
+            self.period = .month
+            anchor = period.start
+        case .week:
+            self.period = .week
+            anchor = period.start
+        case .twoWeeks:
+            self.period = .month
+            anchor = first?.startedAt ?? period.start
+        }
+        requestedEntryId = first?.id ?? entryIds.first
+        requestedWorkspaceTab = "hours"
+    }
+
+    /// The day check for all clients on one day. Empty issues/gaps when the
+    /// database is unavailable.
+    func dayReview(for day: Date) -> DayReview {
+        guard let tracker else { return DayReview.review(entries: [], day: day) }
+        return (try? DayReview.build(store: tracker.store, day: day))
+            ?? DayReview.review(entries: [], day: day)
+    }
+
+    /// Fills a reviewed day gap with a pause, internal work or client work, and
+    /// records it as one undoable step.
+    @discardableResult
+    func fillGap(
+        _ gap: DayReview.Gap,
+        with destination: DayReview.Destination,
+        note: String? = nil
+    ) -> Int64? {
+        guard let tracker else { return nil }
+        do {
+            let entry = try DayReview.fill(
+                gap, with: destination, store: tracker.store,
+                fallbackProfileId: allProfiles.first?.id, note: note
+            )
+            record("Add gap block",
+                perform: { [weak self] in
+                    try? self?.tracker?.store.deleteEntry(id: entry.id)
+                },
+                revert: { [weak self] in
+                    _ = try? self?.tracker?.store.createEntry(
+                        profileId: entry.profileId, projectId: entry.projectId,
+                        startedAt: entry.startedAt, endedAt: entry.endedAt,
+                        status: entry.status, source: entry.source,
+                        kind: entry.kind, billable: entry.billable, note: entry.note
+                    )
+                })
+            refresh()
+            return entry.id
         } catch {
             errorMessage = "\(error)"
             return nil

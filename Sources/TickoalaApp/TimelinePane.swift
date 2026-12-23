@@ -11,23 +11,40 @@ import TickoalaCore
 struct TimelinePane: View {
     @ObservedObject var model: AppModel
     @Binding var selection: Int64?
+    @State private var showDayReview = false
 
     private let labelWidth: CGFloat = 92
     private let rowHeight: CGFloat = 28
     private let gap: CGFloat = 3
 
     var body: some View {
-        GeometryReader { geometry in
-            let hourWidth = max(16, (geometry.size.width - labelWidth - 24) / 24)
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: gap) {
-                    ruler(hourWidth: hourWidth)
-                    ForEach(days, id: \.self) { day in
-                        dayRow(day, hourWidth: hourWidth)
-                    }
-                }
-                .padding(10)
+        VStack(spacing: 0) {
+            HStack {
+                Text("Timeline")
+                    .font(.callout.weight(.medium))
+                Spacer()
+                Button("Day check") { showDayReview = true }
+                    .controlSize(.small)
+                    .help("Check overlaps, missing ends, very short blocks and gaps for \(Formatting.day(model.anchor))")
             }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            Divider()
+            GeometryReader { geometry in
+                let hourWidth = max(16, (geometry.size.width - labelWidth - 24) / 24)
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: gap) {
+                        ruler(hourWidth: hourWidth)
+                        ForEach(days, id: \.self) { day in
+                            dayRow(day, hourWidth: hourWidth)
+                        }
+                    }
+                    .padding(10)
+                }
+            }
+        }
+        .sheet(isPresented: $showDayReview) {
+            DayReviewSheet(model: model)
         }
     }
 
@@ -64,6 +81,8 @@ struct TimelinePane: View {
     private func dayRow(_ day: Date, hourWidth: CGFloat) -> some View {
         let calendar = Formatting.calendar
         let rows = model.overviewEntries.filter { calendar.isDate($0.entry.startedAt, inSameDayAs: day) }
+        let issues = DayReview.review(entries: rows.map(\.entry), day: day).issues
+        let issueIds = Set(issues.flatMap(\.entryIds))
         let isWeekend = calendar.isDateInWeekend(day)
         return HStack(alignment: .top, spacing: 0) {
             VStack(alignment: .trailing, spacing: 0) {
@@ -76,7 +95,7 @@ struct TimelinePane: View {
             ZStack(alignment: .topLeading) {
                 grid(hourWidth: hourWidth, weekend: isWeekend)
                 ForEach(rows) { row in
-                    bar(row, day: day, hourWidth: hourWidth)
+                    bar(row, day: day, hourWidth: hourWidth, hasIssue: issueIds.contains(row.id))
                 }
             }
             .frame(width: 24 * hourWidth, height: rowHeight, alignment: .topLeading)
@@ -99,13 +118,14 @@ struct TimelinePane: View {
     }
 
     @ViewBuilder
-    private func bar(_ row: AppModel.EntryRow, day: Date, hourWidth: CGFloat) -> some View {
+    private func bar(_ row: AppModel.EntryRow, day: Date, hourWidth: CGFloat, hasIssue: Bool) -> some View {
         TimelineBar(
             row: row,
             day: day,
             hourWidth: hourWidth,
             rowHeight: rowHeight,
             isSelected: selection == row.id,
+            hasIssue: hasIssue,
             onSelect: { selection = row.id },
             onMove: { model.shiftEntry(id: row.id, minutes: $0) },
             onResize: { model.resizeEntryEnd(id: row.id, minutes: $0) }
@@ -128,6 +148,7 @@ private struct TimelineBar: View {
     let hourWidth: CGFloat
     let rowHeight: CGFloat
     let isSelected: Bool
+    var hasIssue: Bool = false
     let onSelect: () -> Void
     let onMove: (Int) -> Void
     let onResize: (Int) -> Void
@@ -179,6 +200,15 @@ private struct TimelineBar: View {
                     },
                 including: draggable ? .all : .none
             )
+            .overlay(alignment: .topTrailing) {
+                if hasIssue {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 8))
+                        .foregroundStyle(.orange)
+                        .padding(2)
+                        .help("Overlap, missing end or very short block — open Day check")
+                }
+            }
             .overlay(alignment: .trailing) {
                 Rectangle()
                     .fill(.white.opacity(0.001))

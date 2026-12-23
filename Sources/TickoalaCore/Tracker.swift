@@ -38,13 +38,53 @@ public struct ProfileStatus: Sendable {
     public var weekTotal: TimeInterval
     /// Net hours booked in the current month, up to now. Grows while a block runs.
     public var monthTotal: TimeInterval
+    /// Included-hours bundle for the current month and how much billable work
+    /// has used it so far. Both zero when the client has no bundle.
+    public var includedSeconds: TimeInterval = 0
+    public var includedUsedSeconds: TimeInterval = 0
     /// What was automatically deducted today/this week; 0 if the rule is off.
     public var todayBreak: TimeInterval
     public var weekBreak: TimeInterval
     public var attention: String?
 
+    /// Time left in this month's bundle before extra work starts; nil when the
+    /// client has no bundle.
+    public var includedRemainingSeconds: TimeInterval? {
+        guard includedSeconds > 0 else { return nil }
+        return max(0, includedSeconds - includedUsedSeconds)
+    }
+
     /// This month's revenue at the customer's rate, for the running-total gimmick.
     public var monthAmountCents: Int { profile.amountCents(for: monthTotal) }
+}
+
+/// What reassigning the tail of a running block will do, shown before saving.
+public struct ReassignPreview: Equatable, Sendable {
+    public var originalEntryId: Int64
+    public var fromProfileId: Int64
+    public var fromProfileName: String
+    public var fromProjectId: Int64?
+    public var fromProjectLabel: String
+    public var toProfileId: Int64
+    public var toProfileName: String
+    public var toProjectId: Int64?
+    public var toProjectLabel: String
+    public var startedAt: Date
+    public var splitAt: Date
+    public var now: Date
+    public var originalSeconds: TimeInterval
+    public var movedSeconds: TimeInterval
+    public var totalBefore: TimeInterval
+    public var totalAfter: TimeInterval
+    public var keepsOriginalRunning: Bool
+    public var warnings: [String]
+}
+
+/// The blocks created by a reassignment, enough to undo it in one step.
+public struct ReassignResult: Equatable, Sendable {
+    public var original: TimeEntry
+    public var moved: TimeEntry
+    public var continuing: TimeEntry
 }
 
 public struct TrackerStatus: Sendable {
@@ -395,10 +435,72 @@ public final class Tracker {
         state.pendingStopEntryId = nil
         state.attention = nil
         try store.save(state)
+        try store.clearTemporarySwitch()
         return try store.createEntry(
             profileId: profileId, projectId: project.id, startedAt: now, endedAt: nil,
             status: .running, source: source, kind: kind, note: nil
         )
+    }
+
+    /// Switches to another client while remembering where the interrupted work
+    /// was. Stopping the other timer then offers to continue the earlier project.
+    @discardableResult
+    public func startTemporary(
+        profileId: Int64,
+        projectId: Int64? = nil,
+        now: Date = Date()
+    ) throws -> TimeEntry {
+        var previous: (profileId: Int64, projectId: Int64?)?
+        for entry in try store.runningEntries() where entry.profileId != profileId {
+            previous = (entry.profileId, entry.projectId)
+            break
+        }
+        if previous == nil {
+            for profile in try store.profiles() where profile.id != profileId {
+                let state = try store.state(profileId: profile.id)
+                if state.paused {
+                    previous = (profile.id, state.activeProjectId)
+                    break
+                }
+            }
+        }
+        if let projectId {
+            let project = try store.project(id: projectId)
+            guard let project else { throw TrackerError.unknownProject(String(projectId)) }
+            guard project.profileId == profileId else { throw TrackerError.unknownProject(String(projectId)) }
+            var targetState = try store.state(profileId: profileId)
+            targetState.activeProjectId = projectId
+            try store.save(targetState)
+        }
+        let entry = try start(profileId: profileId, now: now)
+        if let previous, previous.profileId != profileId {
+            try store.saveTemporarySwitch(TemporarySwitch(
+                fromProfileId: previous.profileId,
+                fromProjectId: previous.projectId,
+                toProfileId: profileId,
+                createdAt: now
+            ))
+        }
+        return entry
+    }
+
+    /// Continues the work remembered by the last temporary switch. Returns nil
+    /// when there is nothing (or no longer anything) to resume.
+    @discardableResult
+    public func resumeTemporary(now: Date = Date()) throws -> TimeEntry? {
+        guard let item = try store.temporarySwitch() else { return nil }
+        try store.clearTemporarySwitch()
+        guard let profile = try store.profile(id: item.fromProfileId), profile.active else { return nil }
+        if let projectId = item.fromProjectId {
+            guard let project = try store.project(id: projectId), project.active, project.profileId == profile.id else {
+                return nil
+            }
+            var state = try store.state(profileId: profile.id)
+            state.activeProjectId = project.id
+            state.paused = false
+            try store.save(state)
+        }
+        return try start(profileId: profile.id, now: now)
     }
 
     @discardableResult
@@ -482,6 +584,172 @@ public final class Tracker {
         try store.updateEntry(id: entryId, idleSeconds: entry.idleSeconds + add)
     }
 
+    // MARK: - Reassigning the last minutes
+
+    /// Describes splitting the running block at `splitAt`: the part before goes
+    /// to the original client, the part after to the chosen client, and the
+    /// original block continues running from `now`. Nothing is written.
+    public func previewReassign(
+        entryId: Int64? = nil,
+        toProfileId: Int64,
+        toProjectId: Int64? = nil,
+        splitAt: Date,
+        now: Date = Date()
+    ) throws -> ReassignPreview {
+        let runningEntries = try store.runningEntries()
+        let entry: TimeEntry
+        if let entryId {
+            guard let match = runningEntries.first(where: { $0.id == entryId }) else {
+                throw TrackerError.invalidRange("that block is not running")
+            }
+            entry = match
+        } else if let first = runningEntries.first {
+            entry = first
+        } else {
+            throw TrackerError.invalidRange("no running timer to split")
+        }
+        guard let fromProfile = try store.profile(id: entry.profileId),
+              let toProfile = try store.profile(id: toProfileId) else {
+            throw TrackerError.unknownProfile(String(toProfileId))
+        }
+        guard toProfile.active else {
+            throw TrackerError.invalidRange("\(toProfile.name) is archived")
+        }
+        guard splitAt > entry.startedAt, splitAt < now else {
+            throw TrackerError.invalidRange("the split time must fall between the block's start and now")
+        }
+        if let toProjectId {
+            guard let project = try store.project(id: toProjectId), project.profileId == toProfileId else {
+                throw TrackerError.unknownProject(String(toProjectId))
+            }
+        }
+        let fromProject = try entry.projectId.flatMap { try store.project(id: $0) }
+        var targetProjectId = toProjectId
+        if targetProjectId == nil {
+            targetProjectId = try store.state(profileId: toProfileId).activeProjectId
+        }
+        let toProject = try targetProjectId.flatMap { try store.project(id: $0) }
+        let originalGross = splitAt.timeIntervalSince(entry.startedAt)
+        let movedGross = now.timeIntervalSince(splitAt)
+        let originalBreak = min(entry.breakDuration, originalGross)
+        let idleBefore = min(entry.idleDuration(now: now), max(0, originalGross - originalBreak))
+        let originalSeconds = max(0, originalGross - originalBreak - idleBefore)
+        let totalBefore = entry.duration(now: now)
+        let movedIdle = max(0, min(entry.idleDuration(now: now) - idleBefore, movedGross))
+        let movedSeconds = max(0, movedGross - movedIdle)
+        let totalAfter = originalSeconds + movedSeconds
+
+        var warnings: [String] = []
+        if entry.breakDuration > 0 {
+            warnings.append("This block has a recorded break; it stays with the first part.")
+        }
+        if entry.idleSeconds > 0 {
+            warnings.append("Discarded idle time is split so the net total stays the same.")
+        }
+        let others = try store.entries(from: splitAt, to: now.addingTimeInterval(1), profileId: toProfileId)
+            .filter { $0.id != entry.id }
+        let overlapping = others.filter { other in
+            let end = other.endedAt ?? now
+            return other.startedAt < now && end > splitAt && other.kind != .pause
+        }
+        if !overlapping.isEmpty {
+            warnings.append("\(overlapping.count) existing block\(overlapping.count == 1 ? "" : "s") for \(toProfile.name) overlap this time; check for double counting.")
+        }
+        let issued = try store.issuedInvoices().filter { invoice in
+            guard !invoice.isCredit,
+                  invoice.profileId == entry.profileId || invoice.profileId == toProfileId else { return false }
+            return invoice.periodStart < now && invoice.periodEnd > splitAt
+        }
+        for invoice in issued.prefix(2) {
+            warnings.append("Invoice \(invoice.number) already covers part of this time; its frozen document stays unchanged, but the current draft will differ.")
+        }
+        return ReassignPreview(
+            originalEntryId: entry.id,
+            fromProfileId: entry.profileId,
+            fromProfileName: fromProfile.name,
+            fromProjectId: entry.projectId,
+            fromProjectLabel: fromProject?.label ?? "(no project)",
+            toProfileId: toProfile.id,
+            toProfileName: toProfile.name,
+            toProjectId: toProject?.id,
+            toProjectLabel: toProject?.label ?? "(no project)",
+            startedAt: entry.startedAt,
+            splitAt: splitAt,
+            now: now,
+            originalSeconds: originalSeconds,
+            movedSeconds: movedSeconds,
+            totalBefore: totalBefore,
+            totalAfter: totalAfter,
+            keepsOriginalRunning: true,
+            warnings: warnings
+        )
+    }
+
+    /// Splits the running block: [start, splitAt) stays with the original
+    /// project, [splitAt, now) moves to the chosen client, and the original
+    /// project continues running from now. The whole split is one transaction.
+    @discardableResult
+    public func reassignRunning(
+        entryId: Int64? = nil,
+        toProfileId: Int64,
+        toProjectId: Int64? = nil,
+        splitAt: Date,
+        now: Date = Date()
+    ) throws -> ReassignResult {
+        let preview = try previewReassign(
+            entryId: entryId, toProfileId: toProfileId, toProjectId: toProjectId,
+            splitAt: splitAt, now: now
+        )
+        guard let entry = try store.entry(id: preview.originalEntryId) else {
+            throw TrackerError.unknownEntry(preview.originalEntryId)
+        }
+        return try store.database.transaction {
+            let originalGross = splitAt.timeIntervalSince(entry.startedAt)
+            let originalIdle = min(entry.idleSeconds, max(0, originalGross - entry.breakDuration))
+            let remainingIdle = max(0, entry.idleSeconds - originalIdle)
+            try store.updateEntry(
+                id: entry.id,
+                endedAt: .some(splitAt),
+                idleSeconds: originalIdle,
+                status: .completed
+            )
+            let moved = try store.createEntry(
+                profileId: preview.toProfileId,
+                projectId: preview.toProjectId,
+                startedAt: splitAt,
+                endedAt: now,
+                idleSeconds: remainingIdle,
+                tags: entry.tags,
+                status: .completed,
+                source: entry.source,
+                kind: entry.kind,
+                billable: entry.billable,
+                note: entry.note
+            )
+            let continuing = try store.createEntry(
+                profileId: entry.profileId,
+                projectId: entry.projectId,
+                startedAt: now,
+                endedAt: nil,
+                tags: entry.tags,
+                status: .running,
+                source: entry.source,
+                kind: entry.kind,
+                billable: entry.billable,
+                note: entry.note
+            )
+            var state = try store.state(profileId: entry.profileId)
+            if state.pendingStopEntryId == entry.id {
+                state.pendingStopEntryId = continuing.id
+            }
+            try store.save(state)
+            guard let updatedOriginal = try store.entry(id: entry.id) else {
+                throw TrackerError.unknownEntry(entry.id)
+            }
+            return ReassignResult(original: updatedOriginal, moved: moved, continuing: continuing)
+        }
+    }
+
     // MARK: - Status
 
     /// The status of every active client. `includeTotals` can be turned off for
@@ -515,6 +783,26 @@ public final class Tracker {
             let monthReport = includeTotals
                 ? try Reporting.report(store: store, period: .month, containing: now, profileId: profile.id, now: now)
                 : nil
+            let agreementStart = profile.agreementStartedAt.map { Formatting.calendar.startOfDay(for: $0) }
+            let agreementActive = agreementStart == nil || Formatting.calendar.startOfDay(for: now) >= agreementStart!
+            let includedSeconds = agreementActive
+                ? profile.includedSeconds(inMonthContaining: now)
+                : 0
+            var includedUsed: TimeInterval = 0
+            if agreementActive, let monthReport {
+                let monthRange = monthReport.range
+                if let agreementStart, agreementStart > monthRange.start {
+                    let bundleReport = try Reporting.report(
+                        store: store,
+                        range: DateRange(start: agreementStart, end: monthRange.end),
+                        profileId: profile.id,
+                        now: now
+                    )
+                    includedUsed = bundleReport.billableWorkSecondsByProfile[profile.id] ?? 0
+                } else {
+                    includedUsed = monthReport.billableWorkSecondsByProfile[profile.id] ?? 0
+                }
+            }
             statuses.append(ProfileStatus(
                 profile: profile,
                 project: project,
@@ -525,6 +813,8 @@ public final class Tracker {
                 todayTotal: todayReport?.netTotal ?? 0,
                 weekTotal: weekReport?.netTotal ?? 0,
                 monthTotal: monthReport?.netTotal ?? 0,
+                includedSeconds: includedSeconds,
+                includedUsedSeconds: includedUsed,
                 todayBreak: todayReport?.breakDeduction ?? 0,
                 weekBreak: weekReport?.breakDeduction ?? 0,
                 attention: state.attention

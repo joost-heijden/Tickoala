@@ -124,6 +124,9 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <string>Tickoala uses this to see the name of the Wi-Fi network, so time tracking starts and stops automatically at a client. If you switch detection to Location, the same permission is used to compare your coordinates with the places you stored; nothing is transmitted.</string>
     <key>NSLocationUsageDescription</key>
     <string>Tickoala uses this to see the name of the Wi-Fi network, so time tracking starts and stops automatically at a client. If you switch detection to Location, the same permission is used to compare your coordinates with the places you stored; nothing is transmitted.</string>
+    <!-- Optional local calendar suggestions in the day check. Events never leave the Mac. -->
+    <key>NSCalendarsUsageDescription</key>
+    <string>Tickoala reads your local calendar only when you press Check calendar in Day check, to suggest a label for gaps in your workday. Nothing is stored or transmitted.</string>
 </dict>
 </plist>
 PLIST

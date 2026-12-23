@@ -33,6 +33,7 @@ struct MenuContent: View {
         idlePrompt
         networkPrompts
         runningSection
+        temporarySection
         quickStartSection
         warningsSection
 
@@ -102,6 +103,28 @@ struct MenuContent: View {
                 }
                 Button("Pause") { model.pause(profileId: item.profile.id) }
                 Button("Stop") { model.stop(profileId: item.profile.id) }
+                Button("Assign last minutes…") {
+                    model.showReassignSheet = true
+                    open("today")
+                }
+                Menu("Switch temporarily…") {
+                    ForEach(model.profiles.filter { $0.profile.id != item.profile.id && $0.runningEntry == nil }, id: \.profile.id) { other in
+                        let projects = model.projects(for: other.profile.id)
+                        if projects.isEmpty {
+                            Button(other.profile.name) {
+                                model.startTemporary(profileId: other.profile.id, projectId: nil)
+                            }
+                        } else {
+                            Menu(other.profile.name) {
+                                ForEach(projects) { project in
+                                    Button(project.label) {
+                                        model.startTemporary(profileId: other.profile.id, projectId: project.id)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         ForEach(paused, id: \.profile.id) { item in
@@ -110,6 +133,21 @@ struct MenuContent: View {
                 Text("Today \(Formatting.duration(item.todayTotal))")
                 Button("Resume") { model.resume(profileId: item.profile.id) }
                 Button("End workday") { model.stop(profileId: item.profile.id) }
+            }
+        }
+    }
+
+    /// Work interrupted by a temporary switch, ready to continue in one click.
+    @ViewBuilder
+    private var temporarySection: some View {
+        if let suggestion = model.temporarySuggestion {
+            Section("Temporary switch") {
+                Button("Continue with \(suggestion.label)") {
+                    model.resumeTemporary()
+                }
+                Button("Not now") {
+                    model.dismissTemporarySuggestion()
+                }
             }
         }
     }

@@ -31,7 +31,7 @@ public enum Heatmap {
     ) -> [HeatmapCell] {
         var buckets: [Int: TimeInterval] = [:]
 
-        for entry in entries {
+        for entry in entries where entry.kind != .pause {
             let end = entry.endedAt ?? (entry.status == .running ? now : entry.startedAt)
             let span = end.timeIntervalSince(entry.startedAt)
             guard span > 0 else { continue }

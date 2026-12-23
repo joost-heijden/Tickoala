@@ -22,9 +22,15 @@ Profiles (a profile can be linked to multiple Wi-Fi networks):
   tickoala profile context add    --profile <name|context> --context <ssid>[,ssid2,...]
   tickoala profile context remove --profile <name|context> --context <ssid>[,ssid2,...]
 
-Hourly rate (per customer):
+Hourly rate (per customer, optionally from an effective date):
   tickoala rate list
-  tickoala rate set --profile <name> --rate 87.50 [--currency eur|usd]
+  tickoala rate set --profile <name> --rate 87.50 [--currency eur|usd] [--from YYYY-MM-DD]
+  tickoala rate changes --profile <name>
+
+Client agreement (included hours per month and start date):
+  tickoala agreement list
+  tickoala agreement set --profile <name> --included 4:00 [--starts YYYY-MM-DD]
+  tickoala agreement clear --profile <name>
 
 Projects (an optional hour budget adds a burn-down and warns at 80% and 100%):
   tickoala project list [--profile <name>]
@@ -71,13 +77,19 @@ Automatic break deduction (per customer):
 
 Timer:
   tickoala timer start|stop --profile <name> [--kind work|travel|commute]
+  tickoala timer reassign --profile <target> [--number <project>] --split <time> [--yes]
+  tickoala timer temporary --profile <target> [--number <project>]
+  tickoala timer resume-previous
   tickoala pause  --profile <name>
   tickoala resume --profile <name>
 
+Day review (all customers: overlap, missing end, short blocks and gaps):
+  tickoala day-review [--date <day>]
+
 Correcting blocks:
   tickoala entry list [--period day|week|month] [--date <day>] [--from <time> --to <time>] [--profile <name>]
-  tickoala entry add --profile <name> --number <project number> --start <time> --end <time> [--kind work|travel|commute] [--note "..."] [--tag "a,b"]
-  tickoala entry edit --id <n> [--start <time>] [--end <time>] [--number <project number>] [--status completed|open] [--kind work|travel|commute] [--note "..."] [--tag "a,b"]
+  tickoala entry add --profile <name> --number <project number> --start <time> --end <time> [--kind work|travel|commute|pause] [--billable true|false] [--note "..."] [--tag "a,b"]
+  tickoala entry edit --id <n> [--start <time>] [--end <time>] [--number <project number>] [--status completed|open] [--kind work|travel|commute|pause] [--billable true|false] [--note "..."] [--tag "a,b"]
   tickoala entry delete --id <n>
 
 VAT return (quarterly, per rate):
@@ -146,7 +158,7 @@ func boolOption(_ arguments: Arguments, _ name: String) -> Bool? {
 func kindOption(_ arguments: Arguments) throws -> EntryKind? {
     guard let raw = arguments.string("kind")?.lowercased() else { return nil }
     guard let kind = EntryKind(rawValue: raw) else {
-        throw CLIError.usage("--kind must be work, travel or commute")
+        throw CLIError.usage("--kind must be work, travel, commute or pause")
     }
     return kind
 }
@@ -222,6 +234,12 @@ func run() throws {
 
     case "rate":
         try runRate(arguments)
+
+    case "agreement":
+        try runAgreement(arguments)
+
+    case "day-review":
+        try runDayReview(arguments)
 
     case "billing":
         try runBilling(arguments)
@@ -749,11 +767,91 @@ func runRate(_ arguments: Arguments) throws {
             throw CLIError.usage("cannot read the hourly rate: '\(raw)'")
         }
         let currency = try optionalCurrency(arguments)
-        try tracker.store.updateProfile(id: profile.id, hourlyRateCents: cents, currency: currency)
+        let effective = try arguments.date("from", default: nil)
+        if let effective {
+            try tracker.store.setRateChange(
+                profileId: profile.id, hourlyRateCents: cents, effectiveFrom: effective
+            )
+            if let currency { try tracker.store.updateProfile(id: profile.id, currency: currency) }
+        } else {
+            try tracker.store.updateProfile(id: profile.id, hourlyRateCents: cents, currency: currency)
+        }
         let shown = currency ?? profile.currency
-        print("\(profile.name): \(Formatting.money(cents: cents, currency: shown)) per hour")
+        let fromText = effective.map { " from \(Formatting.day($0))" } ?? ""
+        print("\(profile.name): \(Formatting.money(cents: cents, currency: shown)) per hour\(fromText)")
+    case "changes":
+        let profile = try resolveProfile(arguments, tracker.store)
+        let changes = try tracker.store.rateChanges(profileId: profile.id)
+        if changes.isEmpty {
+            print("\(profile.name): no dated rate changes; base rate \(Formatting.money(cents: profile.hourlyRateCents, currency: profile.currency)) per hour")
+        } else {
+            for change in changes {
+                print("\(profile.name): \(Formatting.day(change.effectiveFrom))  \(Formatting.money(cents: change.hourlyRateCents, currency: profile.currency)) per hour")
+            }
+        }
     default:
-        throw CLIError.usage("usage: tickoala rate list|set")
+        throw CLIError.usage("usage: tickoala rate list|set|changes")
+    }
+}
+
+// MARK: - Client agreement
+
+func runAgreement(_ arguments: Arguments) throws {
+    let tracker = try makeTracker()
+    switch arguments.word(1) ?? "list" {
+    case "list":
+        let profiles = try tracker.store.profiles()
+        let set = profiles.filter { $0.includedMinutesPerMonth > 0 }
+        if set.isEmpty { print("no included-hours agreements set"); return }
+        for profile in set {
+            let start = profile.agreementStartedAt.map { " from \(Formatting.day($0))" } ?? ""
+            print("\(profile.name): \(Formatting.duration(TimeInterval(profile.includedMinutesPerMonth) * 60)) included per month\(start)")
+        }
+    case "set":
+        let profile = try resolveProfile(arguments, tracker.store)
+        guard let raw = arguments.string("included") else {
+            throw CLIError.usage("usage: tickoala agreement set --profile <name> --included 4:00 [--starts YYYY-MM-DD]")
+        }
+        guard let minutes = Formatting.parseHoursMinutes(raw) else {
+            throw CLIError.usage("cannot read --included: '\(raw)' (use 4:00 or 4)")
+        }
+        let starts = try arguments.date("starts", default: nil)
+        try tracker.store.updateAgreement(
+            profileId: profile.id, includedMinutesPerMonth: minutes, startedAt: starts
+        )
+        let start = starts.map { " from \(Formatting.day($0))" } ?? ""
+        print("\(profile.name): \(Formatting.duration(TimeInterval(minutes) * 60)) included per month\(start)")
+    case "clear":
+        let profile = try resolveProfile(arguments, tracker.store)
+        try tracker.store.updateAgreement(profileId: profile.id, includedMinutesPerMonth: 0, startedAt: nil)
+        print("\(profile.name): included-hours agreement cleared")
+    default:
+        throw CLIError.usage("usage: tickoala agreement list|set|clear")
+    }
+}
+
+// MARK: - Day review
+
+func runDayReview(_ arguments: Arguments) throws {
+    let tracker = try makeTracker()
+    let day = try arguments.date("date", default: Date()) ?? Date()
+    let review = try DayReview.build(store: tracker.store, day: day)
+    print("Day review \(Formatting.day(review.day)) — \(Formatting.duration(review.workedSeconds)) worked"
+          + (review.nonBillableSeconds > 0 ? " (\(Formatting.duration(review.nonBillableSeconds)) not billable)" : ""))
+    if review.issues.isEmpty {
+        print("  no overlaps, missing ends or very short blocks")
+    } else {
+        for issue in review.issues {
+            print("  ! \(issue.message)")
+        }
+    }
+    if review.gaps.isEmpty {
+        print("  no gaps of 5 minutes or more")
+    } else {
+        for gap in review.gaps {
+            let title = gap.suggestedTitle.map { " — \($0)" } ?? ""
+            print("  gap \(Formatting.clock(gap.start))–\(Formatting.clock(gap.end)) (\(Formatting.duration(gap.seconds)))\(title)")
+        }
     }
 }
 
@@ -906,16 +1004,19 @@ func runRenderRetainers(_ arguments: Arguments, tracker: Tracker) throws {
     }
     let outDir = arguments.string("out").map { ($0 as NSString).expandingTildeInPath }
     for profile in profiles {
-        guard let invoice = try Invoicing.fixedInvoice(
-            store: tracker.store, profileId: profile.id, period: period
-        ) else { continue }
         if let outDir {
+            guard let invoice = try Invoicing.fixedInvoice(
+                store: tracker.store, profileId: profile.id, period: period
+            ) else { continue }
             let safe = profile.name.replacingOccurrences(of: "/", with: "-")
             let url = URL(fileURLWithPath: outDir).appendingPathComponent("invoice-\(invoice.number)-\(safe).pdf")
             try InvoicePDF.data(for: invoice).write(to: url)
             print("\(profile.name): invoice \(invoice.number) — \(Formatting.money(cents: invoice.totalCents, currency: invoice.currency)) → \(url.path)")
         } else {
-            print("\(profile.name): invoice \(invoice.number) — \(Formatting.money(cents: invoice.totalCents, currency: invoice.currency)) (not written; pass --out <dir> to save the PDF)")
+            guard let preview = try Invoicing.fixedInvoicePreview(
+                store: tracker.store, profileId: profile.id, period: period
+            ) else { continue }
+            print("\(profile.name): concept \(Formatting.money(cents: preview.totalCents, currency: preview.currency)) — no number assigned; pass --out <dir> to issue and save the PDF")
         }
     }
 }
@@ -924,16 +1025,79 @@ func runRenderRetainers(_ arguments: Arguments, tracker: Tracker) throws {
 
 func runTimer(_ arguments: Arguments) throws {
     let tracker = try makeTracker()
-    let profile = try resolveProfile(arguments, tracker.store)
-    switch arguments.word(1) ?? "" {
+    let action = arguments.word(1) ?? ""
+    func targetProfile() throws -> Profile {
+        try resolveProfile(arguments, tracker.store)
+    }
+    switch action {
     case "start":
+        let profile = try targetProfile()
         let entry = try tracker.start(profileId: profile.id, kind: try kindOption(arguments) ?? .work)
         print("block \(entry.id) running since \(Formatting.clock(entry.startedAt)) (\(entry.kind.rawValue))")
     case "stop":
+        let profile = try targetProfile()
         let entry = try tracker.stop(profileId: profile.id)
         print(entry.map { "block \($0.id) stopped — \(Formatting.duration($0.duration()))" } ?? "no timer was running")
+    case "temporary":
+        let profile = try targetProfile()
+        var projectId: Int64?
+        if let number = arguments.string("number") {
+            guard let project = try tracker.store.project(profileId: profile.id, number: number) else {
+                throw TrackerError.unknownProject(number)
+            }
+            projectId = project.id
+        }
+        let entry = try tracker.startTemporary(profileId: profile.id, projectId: projectId)
+        let previous = try tracker.store.temporarySwitch()
+        var detail = ""
+        if let previous, let from = try tracker.store.profile(id: previous.fromProfileId) {
+            let project = try previous.fromProjectId.flatMap { try tracker.store.project(id: $0) }
+            detail = " — temporarily switched from \(from.name)\(project.map { " · \($0.label)" } ?? "")"
+        }
+        print("block \(entry.id) running since \(Formatting.clock(entry.startedAt)) (\(entry.kind.rawValue))\(detail)")
+    case "resume-previous":
+        guard let entry = try tracker.resumeTemporary() else {
+            print("nothing to resume from a temporary switch")
+            return
+        }
+        print("block \(entry.id) resumed at \(Formatting.clock(entry.startedAt))")
+    case "reassign":
+        let profile = try targetProfile()
+        guard let split = try arguments.date("split", default: nil) else {
+            throw CLIError.usage("usage: tickoala timer reassign --profile <target> [--number <project>] --split <time> [--yes]")
+        }
+        guard let running = try tracker.store.runningEntries().first else {
+            throw TrackerError.invalidRange("no running timer to split")
+        }
+        let projectId: Int64?
+        if let number = arguments.string("number") {
+            guard let project = try tracker.store.project(profileId: profile.id, number: number) else {
+                throw TrackerError.unknownProject(number)
+            }
+            projectId = project.id
+        } else {
+            projectId = nil
+        }
+        let preview = try tracker.previewReassign(
+            entryId: running.id, toProfileId: profile.id, toProjectId: projectId, splitAt: split
+        )
+        func clock(_ seconds: TimeInterval) -> String { Formatting.duration(seconds) }
+        print("Reassign \(preview.originalSeconds > 0 ? clock(preview.originalSeconds) : "0:00") to \(preview.fromProfileName) · \(preview.fromProjectLabel)"
+              + " [\(Formatting.clock(preview.startedAt))–\(Formatting.clock(preview.splitAt))]")
+        print("\(preview.movedSeconds > 0 ? clock(preview.movedSeconds) : "0:00") to \(preview.toProfileName) · \(preview.toProjectLabel)"
+              + " [\(Formatting.clock(preview.splitAt))–\(Formatting.clock(preview.now))]")
+        print("Then continues \(preview.fromProfileName) · \(preview.fromProjectLabel). Total \(clock(preview.totalBefore)) → \(clock(preview.totalAfter)).")
+        for warning in preview.warnings { print("  ! \(warning)") }
+        guard arguments.flag("yes") else {
+            print("Preview only — nothing changed. Pass --yes to confirm.")
+            return
+        }
+        let result = try tracker.reassignRunning(
+            entryId: running.id, toProfileId: profile.id, toProjectId: projectId, splitAt: split
+        )
+        print("Reassigned. Block \(result.moved.id) moved; block \(result.continuing.id) continues on \(preview.fromProfileName).")
     default:
-        throw CLIError.usage("usage: tickoala timer start|stop --profile <name>")
+        throw CLIError.usage("usage: tickoala timer start|stop|temporary|resume-previous|reassign --profile <name>")
     }
 }
 
@@ -953,7 +1117,8 @@ func runEntry(_ arguments: Arguments) throws {
             let end = entry.endedAt.map(Formatting.clock) ?? "…"
             let kind = entry.kind == .work ? "" : "  [\(entry.kind.rawValue)]"
             let tags = entry.tags.isEmpty ? "" : "  [\(Tags.text(entry.tags))]"
-            print("\(entry.id)  \(Formatting.day(entry.startedAt))  \(Formatting.clock(entry.startedAt))–\(end)  \(Formatting.duration(entry.duration()))  \(profile?.name ?? "?")  \(project?.label ?? "(no project)")  \(entry.status.rawValue)  \(entry.source.rawValue)\(kind)\(tags)\(entry.note.map { "  \"\($0)\"" } ?? "")")
+            let billable = entry.billable ? "" : "  [not billed]"
+            print("\(entry.id)  \(Formatting.day(entry.startedAt))  \(Formatting.clock(entry.startedAt))–\(end)  \(Formatting.duration(entry.duration()))  \(profile?.name ?? "?")  \(project?.label ?? "(no project)")  \(entry.status.rawValue)  \(entry.source.rawValue)\(kind)\(tags)\(billable)\(entry.note.map { "  \"\($0)\"" } ?? "")")
         }
     case "add":
         let profile = try resolveProfile(arguments, tracker.store)
@@ -973,6 +1138,7 @@ func runEntry(_ arguments: Arguments) throws {
             profileId: profile.id, projectId: projectId, startedAt: start, endedAt: end,
             tags: Tags.parse(arguments.string("tag")),
             status: .completed, source: .manual, kind: try kindOption(arguments) ?? .work,
+            billable: boolOption(arguments, "billable") ?? !arguments.flag("non-billable"),
             note: arguments.string("note")
         )
         print("block \(entry.id) added: \(Formatting.timestamp(start)) – \(Formatting.clock(end)) (\(Formatting.duration(entry.duration())))")
@@ -1015,6 +1181,7 @@ func runEntry(_ arguments: Arguments) throws {
             tags: arguments.string("tag").map { Tags.parse($0) },
             status: status,
             kind: try kindOption(arguments),
+            billable: boolOption(arguments, "billable") ?? (arguments.flag("non-billable") ? false : nil),
             note: arguments.string("note").map { Optional($0) }
         )
         if let updated = try tracker.store.entry(id: id) {
@@ -1082,6 +1249,9 @@ func runReport(_ arguments: Arguments) throws {
     } else {
         print("total: \(Formatting.duration(report.total))  (\(Formatting.decimalHours(report.total)) hours)")
     }
+    if report.nonBillableSeconds > 0 {
+        print("not billable: \(Formatting.duration(report.nonBillableSeconds)) (still in the workweek)")
+    }
     for total in report.amountsByCurrency where total.amountCents > 0 {
         print("amount: \(Formatting.money(cents: total.amountCents, currency: total.currency))")
     }
@@ -1089,8 +1259,12 @@ func runReport(_ arguments: Arguments) throws {
         let withRate = report.byProfile.filter { $0.hasHourlyRate }
         if profile == nil, withRate.count > 1 {
             for item in withRate {
-                print("  \(item.label): \(Formatting.money(cents: item.amountCents, currency: item.currency))")
+                let effective = item.effectiveRateCents > 0 ? "  (effective \(Formatting.money(cents: item.effectiveRateCents, currency: item.currency))/h)" : ""
+                print("  \(item.label): \(Formatting.money(cents: item.amountCents, currency: item.currency))\(effective)")
             }
+        } else if let profile, let item = report.byProfile.first(where: { $0.label == profile.name }),
+                  item.effectiveRateCents > 0 {
+            print("effective: \(Formatting.money(cents: item.effectiveRateCents, currency: item.currency))/h")
         }
     }
     if !report.byProject.isEmpty {

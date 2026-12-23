@@ -138,5 +138,69 @@ func adapterChecks() {
             let store = try Store(path: database)
             expectEqual(try store.entry(id: 1)?.duration(), 7 * 3600)
         }
+        test("retainer preview via the CLI allocates no invoice number") {
+            let database = NSTemporaryDirectory() + "tickoala-cli-\(UUID().uuidString).sqlite3"
+            let outDir = NSTemporaryDirectory() + "tickoala-retainer-\(UUID().uuidString)"
+            try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+            defer {
+                Fixture.remove(database)
+                try? FileManager.default.removeItem(atPath: outDir)
+            }
+            _ = try runCLI(["profile", "add", "--name", "Organization A", "--context", "Office A"], database: database)
+            let setup = try Store(path: database)
+            var settings = try setup.invoiceSettings()
+            settings.senderName = "Studio Koala"
+            settings.senderAddress = "Main Street 1"
+            try setup.updateInvoiceSettings(settings)
+            let profileA = try setup.profile(matching: "Organization A")
+            try setup.updateProfileInvoicing(
+                id: profileA.id, billingAddress: "Client Street 1", vatNumber: "",
+                vatRatePercent: 21, poNumber: ""
+            )
+            _ = try runCLI(["retainer", "set", "--profile", "Organization A", "--amount", "100", "--description", "Support"], database: database)
+            let preview = try runCLI(["retainer", "render-invoices", "--month", "2026-01", "--profile", "Organization A"], database: database)
+            expectEqual(preview.status, 0, "output: \(preview.output)")
+            expect(preview.output.contains("concept"), "preview names the concept: \(preview.output)")
+            var store = try Store(path: database)
+            expectEqual(try store.issuedInvoices().count, 0, "preview writes no invoice")
+            expectEqual(try store.invoiceSettings().nextInvoiceNumber, 1, "number counter untouched")
+
+            let issued = try runCLI(["retainer", "render-invoices", "--month", "2026-01", "--profile", "Organization A", "--out", outDir], database: database)
+            expectEqual(issued.status, 0, "output: \(issued.output)")
+            store = try Store(path: database)
+            expectEqual(try store.issuedInvoices().map(\.number), ["0001"])
+            expect(FileManager.default.fileExists(atPath: outDir + "/invoice-0001-Organization A.pdf"), "PDF written")
+        }
+
+        test("timer reassign previews without changing data, then splits on --yes") {
+            let database = NSTemporaryDirectory() + "tickoala-cli-\(UUID().uuidString).sqlite3"
+            defer { Fixture.remove(database) }
+            _ = try runCLI(["profile", "add", "--name", "Organization A", "--context", "Office A"], database: database)
+            _ = try runCLI(["profile", "add", "--name", "Organization B", "--context", "Office B"], database: database)
+            _ = try runCLI(["project", "add", "--profile", "Organization A", "--number", "1", "--name", "Design"], database: database)
+            _ = try runCLI(["project", "add", "--profile", "Organization B", "--number", "2", "--name", "Call"], database: database)
+            let now = Date()
+            let start = Formatting.timestamp(now.addingTimeInterval(-3600))
+            let end = Formatting.timestamp(now.addingTimeInterval(-300))
+            let split = Formatting.timestamp(now.addingTimeInterval(-720))
+            _ = try runCLI(["entry", "add", "--profile", "Organization A", "--number", "1", "--start", start, "--end", end], database: database)
+            _ = try runCLI(["entry", "edit", "--id", "1", "--end", "-", "--status", "running"], database: database)
+
+            let preview = try runCLI(["timer", "reassign", "--profile", "Organization B", "--number", "2", "--split", split], database: database)
+            expectEqual(preview.status, 0, "output: \(preview.output)")
+            expect(preview.output.contains("Preview only"), "preview says nothing changed: \(preview.output)")
+            expect(preview.output.contains("Total"), "preview shows both parts: \(preview.output)")
+            var store = try Store(path: database)
+            expectEqual(try store.entries(from: now.addingTimeInterval(-3700), to: now.addingTimeInterval(2)).count, 1, "preview wrote nothing")
+
+            let confirmed = try runCLI(["timer", "reassign", "--profile", "Organization B", "--number", "2", "--split", split, "--yes"], database: database)
+            expectEqual(confirmed.status, 0, "output: \(confirmed.output)")
+            store = try Store(path: database)
+            let entries = try store.entries(from: now.addingTimeInterval(-3700), to: now.addingTimeInterval(2))
+            expectEqual(entries.count, 3, "original, moved and continuing")
+            expectEqual(entries.filter { $0.status == .running }.count, 1)
+            expectEqual(entries.filter { $0.status == .running }.first?.profileId, 1, "original client continues")
+        }
+
     }
 }

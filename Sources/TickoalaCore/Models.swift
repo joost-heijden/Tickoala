@@ -177,6 +177,12 @@ public struct Profile: Equatable, Identifiable, Sendable, Codable {
     public var travelRateCents: Int
     /// Hourly rate for the commute. Zero means the commute is not invoiced at all.
     public var commuteRateCents: Int
+    /// Number of work minutes included per calendar month by the client
+    /// agreement. Zero means no bundle.
+    public var includedMinutesPerMonth: Int
+    /// First day the included-hours agreement applies. `nil` applies from the
+    /// beginning of time; a partial first month is prorated.
+    public var agreementStartedAt: Date?
 
     public init(
         id: Int64,
@@ -198,7 +204,9 @@ public struct Profile: Equatable, Identifiable, Sendable, Codable {
         presenceRadiusMeters: Int = 150,
         kmRateCents: Int = 0,
         travelRateCents: Int = 0,
-        commuteRateCents: Int = 0
+        commuteRateCents: Int = 0,
+        includedMinutesPerMonth: Int = 0,
+        agreementStartedAt: Date? = nil
     ) {
         self.id = id
         self.name = name
@@ -220,6 +228,8 @@ public struct Profile: Equatable, Identifiable, Sendable, Codable {
         self.kmRateCents = kmRateCents
         self.travelRateCents = max(0, travelRateCents)
         self.commuteRateCents = max(0, commuteRateCents)
+        self.includedMinutesPerMonth = max(0, includedMinutesPerMonth)
+        self.agreementStartedAt = agreementStartedAt
     }
 
     /// Is there a rate set that can be used for calculations?
@@ -256,12 +266,41 @@ public struct Profile: Equatable, Identifiable, Sendable, Codable {
         case .work: return hourlyRateCents
         case .travel: return travelRateCents > 0 ? travelRateCents : hourlyRateCents
         case .commute: return commuteRateCents
+        case .pause: return 0
         }
     }
 
-    /// Is a block of this kind invoiced? The commute is only billable with a rate.
+    /// Is a block of this kind invoiced? The commute is only billable with a
+    /// rate, and a pause is never work.
     public func isBillable(kind: EntryKind) -> Bool {
-        kind != .commute || commuteRateCents > 0
+        switch kind {
+        case .work, .travel: return true
+        case .commute: return commuteRateCents > 0
+        case .pause: return false
+        }
+    }
+
+    /// The hourly rate in effect for work on `date`, using the dated rate
+    /// changes when present and the profile's base rate otherwise.
+    public func effectiveRateCents(on date: Date, changes: [RateChange]) -> Int {
+        let day = Formatting.calendar.startOfDay(for: date)
+        let match = changes
+            .filter { Formatting.calendar.startOfDay(for: $0.effectiveFrom) <= day }
+            .max { Formatting.calendar.startOfDay(for: $0.effectiveFrom) < Formatting.calendar.startOfDay(for: $1.effectiveFrom) }
+        return match?.hourlyRateCents ?? hourlyRateCents
+    }
+
+    /// Included bundle seconds for a calendar month containing `date`, prorated
+    /// from the agreement's start day. Zero when no bundle is set or the month
+    /// falls before the agreement starts.
+    public func includedSeconds(inMonthContaining date: Date, calendar: Calendar = Formatting.calendar) -> TimeInterval {
+        guard includedMinutesPerMonth > 0,
+              let month = calendar.dateInterval(of: .month, for: date) else { return 0 }
+        let start = max(month.start, agreementStartedAt.map { calendar.startOfDay(for: $0) } ?? month.start)
+        let end = month.end
+        guard end > start, end.timeIntervalSince(month.start) > 0 else { return 0 }
+        let fraction = end.timeIntervalSince(start) / end.timeIntervalSince(month.start)
+        return TimeInterval(includedMinutesPerMonth * 60) * fraction
     }
 
     /// Display in lists: all linked Wi-Fi contexts on one line.
@@ -381,12 +420,16 @@ public enum EntryKind: String, CaseIterable, Sendable {
     case travel
     /// Home-to-office travel, Dutch "woon-werkverkeer". Usually not billable.
     case commute
+    /// A gap explicitly marked as a pause. It appears in the timeline but is
+    /// never counted as worked time or billed.
+    case pause
 
     public var label: String {
         switch self {
         case .work: return "Work"
         case .travel: return "Travel"
         case .commute: return "Commute"
+        case .pause: return "Pause"
         }
     }
 }
@@ -463,6 +506,9 @@ public struct TimeEntry: Equatable, Identifiable, Sendable {
     public var source: EntrySource
     /// Work, travel or commute. Everything recorded before this existed is work.
     public var kind: EntryKind
+    /// False for internal or goodwill work: it counts in the workweek but is
+    /// left off invoices and VAT.
+    public var billable: Bool
     public var note: String?
     public var createdAt: Date
     public var updatedAt: Date
@@ -481,6 +527,7 @@ public struct TimeEntry: Equatable, Identifiable, Sendable {
         status: EntryStatus,
         source: EntrySource,
         kind: EntryKind = .work,
+        billable: Bool = true,
         note: String?,
         createdAt: Date,
         updatedAt: Date
@@ -498,6 +545,7 @@ public struct TimeEntry: Equatable, Identifiable, Sendable {
         self.status = status
         self.source = source
         self.kind = kind
+        self.billable = billable && kind != .pause
         self.note = note
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -680,6 +728,21 @@ public struct Retainer: Equatable, Sendable {
         guard let endMonth, let month else { return date <= endsAt }
         return month.start <= endMonth.start
     }
+
+    /// Whether this retainer belongs on an invoice for `period`: active, in the
+    /// right recurrence month, and not started after its end date. This is the
+    /// single rule used by the normal invoice, fixed invoices and the candidate
+    /// lists, so an expired or off-cycle retainer can never slip through.
+    public func bills(in period: DateRange, calendar: Calendar = Formatting.calendar) -> Bool {
+        guard isSet else { return false }
+        guard recurrence.billingMonths(calendar: calendar)
+            .contains(calendar.component(.month, from: period.start)) else { return false }
+        guard let endsAt else { return true }
+        let start = calendar.startOfDay(for: period.start)
+        let lastDay = calendar.startOfDay(for: endsAt)
+        guard start <= lastDay else { return false }
+        return coversMonth(containing: period.start, calendar: calendar)
+    }
 }
 
 /// How often a retainer recurs. Monthly is the default; quarterly and yearly
@@ -740,6 +803,38 @@ public struct NonWorkingDay: Equatable, Identifiable, Sendable {
 
     /// What to show: the label if there is one, otherwise the kind.
     public var display: String { label.isEmpty ? kind.label : label }
+}
+
+/// A dated hourly rate. The newest change on or before a work block's day wins;
+/// future changes can be prepared without touching earlier, uninvoiced time.
+public struct RateChange: Equatable, Identifiable, Sendable {
+    public var id: Int64
+    public var profileId: Int64
+    public var effectiveFrom: Date
+    public var hourlyRateCents: Int
+
+    public init(id: Int64 = 0, profileId: Int64, effectiveFrom: Date, hourlyRateCents: Int) {
+        self.id = id
+        self.profileId = profileId
+        self.effectiveFrom = effectiveFrom
+        self.hourlyRateCents = max(0, hourlyRateCents)
+    }
+}
+
+/// Work that was temporarily interrupted by switching to another client. Once
+/// the other timer stops, Tickoala can offer to continue where you left off.
+public struct TemporarySwitch: Equatable, Sendable {
+    public var fromProfileId: Int64
+    public var fromProjectId: Int64?
+    public var toProfileId: Int64
+    public var createdAt: Date
+
+    public init(fromProfileId: Int64, fromProjectId: Int64?, toProfileId: Int64, createdAt: Date = Date()) {
+        self.fromProfileId = fromProfileId
+        self.fromProjectId = fromProjectId
+        self.toProfileId = toProfileId
+        self.createdAt = createdAt
+    }
 }
 
 public enum EventKind: String, Sendable {

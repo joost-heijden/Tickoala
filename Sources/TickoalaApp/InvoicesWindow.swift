@@ -482,6 +482,18 @@ struct InvoicesWindow: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(candidate.profile.name).font(.headline)
+                    if candidate.isIssued {
+                        Text("Definitief")
+                            .font(.caption.bold())
+                            .foregroundStyle(.green)
+                    } else {
+                        Text("CONCEPT")
+                            .font(.caption.bold())
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                    }
                     Spacer()
                     if let number = candidate.number {
                         Text("Invoice \(number)")
@@ -502,11 +514,15 @@ struct InvoicesWindow: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
 
-                if candidate.lines.count > 1 || candidate.grossSeconds == 0 {
-                    Text(lineSummary(candidate))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
+                if candidate.isIssued {
+                    if candidate.lines.count > 1 || candidate.grossSeconds == 0 {
+                        Text(lineSummary(candidate))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                    }
+                } else {
+                    invoiceBreakdown(candidate)
                 }
 
                 if candidate.isIssued, candidate.postIssueDeltaCents != 0 {
@@ -614,10 +630,12 @@ struct InvoicesWindow: View {
 
                 HStack(spacing: 8) {
                     Menu("Export") {
+                        Button("Concept PDF (no number)") { conceptPDF(candidate) }
+                            .disabled(candidate.isIssued || candidate.overlapNumber != nil)
                         Button("Invoice PDF") { createPDF(candidate) }
-                            .disabled(!missing.isEmpty || candidate.overlapNumber != nil)
+                            .disabled(!candidate.isIssued || missing.count > 0 || candidate.overlapNumber != nil)
                         Button("UBL/Peppol XML") { exportUBL(candidate) }
-                            .disabled(!missing.isEmpty || candidate.overlapNumber != nil)
+                            .disabled(!candidate.isIssued || missing.count > 0 || candidate.overlapNumber != nil)
                         Divider()
                         Button("Current hours CSV") { exportCSV(candidate) }
                     }
@@ -631,13 +649,135 @@ struct InvoicesWindow: View {
                     if sendingId == candidate.id {
                         ProgressView().controlSize(.small)
                     }
-                    Button("Approve & send") { sendTarget = candidate }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(!missing.isEmpty || candidate.overlapNumber != nil || !canSend(candidate) || sendingId != nil)
-                        .help(sendDisabledReason(candidate) ?? "Review and send this invoice")
+                    if !candidate.isIssued {
+                        Button("Definitief maken") { issue(candidate) }
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(missing.count > 0 || candidate.overlapNumber != nil)
+                            .help("Allocate an invoice number and freeze this document. Preview and export stay number-free until then.")
+                    } else {
+                        Button("Approve & send") { sendTarget = candidate }
+                            .disabled(missing.count > 0 || candidate.overlapNumber != nil || !canSend(candidate) || sendingId != nil)
+                            .help(sendDisabledReason(candidate) ?? "Review and send this invoice")
+                    }
+                }
+                if !candidate.isIssued {
+                    Text("Only Definitief maken allocates a number. A concept PDF stays marked CONCEPT.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
+    }
+
+    /// The customer-facing concept with a per-project audit trail next to it.
+    /// A deviation can jump straight back to the blocks that caused it.
+    @ViewBuilder
+    private func invoiceBreakdown(_ candidate: AppModel.InvoiceCandidate) -> some View {
+        let draft = model.currentInvoiceDraft(for: candidate)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Concept preview")
+                    .font(.headline)
+                Spacer()
+                Text(Formatting.money(cents: draft?.totalCents ?? candidate.currentTotalCents, currency: candidate.profile.currency))
+                    .font(.headline)
+                    .monospacedDigit()
+            }
+            if let draft {
+                if draft.includedSeconds > 0 {
+                    Text("Bundle: \(Formatting.duration(draft.includedUsedSeconds)) of \(Formatting.duration(draft.includedSeconds)) included this period, \(Formatting.duration(max(0, draft.includedSeconds - draft.includedUsedSeconds))) left.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if draft.nonBillableSeconds > 0 {
+                    Text("\(Formatting.duration(draft.nonBillableSeconds)) marked not billable is left off this invoice.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if draft.breakdowns.isEmpty, draft.lines.isEmpty {
+                    Text("No recorded work in this period.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(draft.breakdowns) { item in
+                    breakdownRow(item, candidate: candidate)
+                }
+                if draft.breakdowns.isEmpty {
+                    ForEach(Array(draft.lines.enumerated()), id: \.offset) { _, line in
+                        HStack {
+                            Text(line.label)
+                            Spacer()
+                            Text(Formatting.money(cents: line.amountCents, currency: candidate.profile.currency))
+                                .monospacedDigit()
+                        }
+                        .font(.callout)
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .background(Color.gray.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    @ViewBuilder
+    private func breakdownRow(_ item: InvoiceLineBreakdown, candidate: AppModel.InvoiceCandidate) -> some View {
+        let hasBlocks = !item.entryIds.isEmpty || !item.nonBillableEntryIds.isEmpty
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(item.label)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                if item.hasDeviation {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.orange)
+                        .help("This line has a break, rounding, bundle or rate change to review.")
+                }
+                Spacer()
+                Text(Formatting.money(cents: item.amountCents, currency: candidate.profile.currency))
+                    .font(.callout)
+                    .monospacedDigit()
+            }
+            HStack(spacing: 8) {
+                Text("Registered \(Formatting.duration(item.recordedSeconds))")
+                if item.breakSeconds > 0.5 {
+                    Text("· break −\(Formatting.duration(item.breakSeconds))")
+                }
+                if abs(item.roundedSeconds - item.netSeconds) > 0.5 {
+                    Text("· rounded \(Formatting.duration(item.roundedSeconds))")
+                }
+                if item.includedSeconds > 0.5 {
+                    Text("· included \(Formatting.duration(item.includedSeconds))")
+                }
+                if item.nonBillableSeconds > 0.5 {
+                    Text("· not billed \(Formatting.duration(item.nonBillableSeconds))")
+                }
+                Spacer()
+                if item.hourlyRateCents > 0 {
+                    Text("\(Formatting.money(cents: item.hourlyRateCents, currency: candidate.profile.currency))/h")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            if item.hourlyRateCents == 0, item.invoicedSeconds > 0.5 {
+                Text("No hourly rate set")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if hasBlocks {
+                Button(item.hasDeviation ? "Open blocks behind this difference" : "Open blocks") {
+                    let ids = item.entryIds.isEmpty ? item.nonBillableEntryIds : item.entryIds
+                    model.openInvoiceBreakdown(
+                        profileId: candidate.profile.id,
+                        period: DateRange(start: candidate.periodStart, end: candidate.periodEnd),
+                        entryIds: ids
+                    )
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+        }
+        .padding(.vertical, 3)
+        Divider()
     }
 
     private var periodKindBinding: Binding<InvoicePeriodKind> {
@@ -871,7 +1011,47 @@ struct InvoicesWindow: View {
         model.requestedInvoicingSection = "vat"
     }
 
+    /// Allocates the number and freezes the document. Before this step the
+    /// concept preview and concept PDF never touch the invoice history.
+    private func issue(_ candidate: AppModel.InvoiceCandidate) {
+        guard !candidate.isIssued else { return }
+        guard let invoice = model.makeInvoice(
+            profileId: candidate.profile.id,
+            period: DateRange(start: candidate.periodStart, end: candidate.periodEnd),
+            poNumber: po(candidate)
+        ) else {
+            status = model.errorMessage ?? "Could not issue the invoice."
+            return
+        }
+        status = "Invoice \(invoice.number) issued and frozen."
+        model.refresh()
+        selectedCandidateId = candidate.id
+    }
+
+    private func conceptPDF(_ candidate: AppModel.InvoiceCandidate) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = "concept-\(safeName(candidate.profile.name))-\(periodLabel).pdf"
+        panel.message = "Save the concept invoice for \(candidate.profile.name) — no number is allocated"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let invoice = model.makeConceptInvoice(
+            profileId: candidate.profile.id,
+            period: DateRange(start: candidate.periodStart, end: candidate.periodEnd),
+            poNumber: po(candidate)
+        ) else {
+            status = model.errorMessage ?? "Could not build the concept."
+            return
+        }
+        if model.write(invoice, to: url, includeHours: includeHoursPDF(candidate)) {
+            status = "Concept PDF saved without a number."
+        }
+    }
+
     private func createPDF(_ candidate: AppModel.InvoiceCandidate) {
+        guard candidate.isIssued else {
+            status = "Press Definitief maken first; only that allocates a number."
+            return
+        }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.nameFieldStringValue = pdfName(candidate)
@@ -889,6 +1069,10 @@ struct InvoicesWindow: View {
     }
 
     private func exportUBL(_ candidate: AppModel.InvoiceCandidate) {
+        guard candidate.isIssued else {
+            status = "Press Definitief maken first; only that allocates a number."
+            return
+        }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.xml]
         panel.nameFieldStringValue = ublName(candidate)
@@ -1092,6 +1276,10 @@ struct InvoicesWindow: View {
     }
 
     private func send(_ candidate: AppModel.InvoiceCandidate) {
+        guard candidate.isIssued else {
+            status = "Press Definitief maken first; only that allocates a number."
+            return
+        }
         let recipient = email(candidate)
         guard !recipient.isEmpty else {
             status = "No email address for \(candidate.profile.name)."

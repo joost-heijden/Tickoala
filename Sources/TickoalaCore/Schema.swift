@@ -296,6 +296,33 @@ enum Schema {
         ALTER TABLE invoices ADD COLUMN sent_at INTEGER;
         ALTER TABLE invoices ADD COLUMN send_error TEXT;
         """,
+
+        // Agreement data: blocks that are not billed still count as worked time,
+        // clients can include a number of hours per month, and rates can change
+        // on a chosen effective date. Temporary switches remember the work that
+        // was interrupted so it can be resumed with one click.
+        """
+        ALTER TABLE time_entries ADD COLUMN billable INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE profiles ADD COLUMN included_minutes INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE profiles ADD COLUMN agreement_started_at INTEGER;
+
+        CREATE TABLE rate_changes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+            effective_from INTEGER NOT NULL,
+            hourly_rate_cents INTEGER NOT NULL,
+            UNIQUE (profile_id, effective_from)
+        );
+        CREATE INDEX idx_rate_changes_profile ON rate_changes (profile_id, effective_from);
+
+        CREATE TABLE temporary_switches (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            from_profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+            from_project_id INTEGER,
+            to_profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+            created_at INTEGER NOT NULL
+        );
+        """,
     ]
 
     static func migrate(_ database: Database) throws {

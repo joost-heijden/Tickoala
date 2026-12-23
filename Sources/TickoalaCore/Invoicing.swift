@@ -219,6 +219,37 @@ public struct IssuedInvoiceContent: Equatable, Sendable, Codable {
     }
 }
 
+/// The explanation behind one project line on a concept invoice: recorded time,
+/// pauses, rounding, included bundle hours, rate and price, plus the blocks a
+/// discrepancy can jump back to.
+public struct InvoiceLineBreakdown: Equatable, Sendable, Identifiable {
+    public var id: String
+    public var label: String
+    public var projectId: Int64?
+    public var recordedSeconds: TimeInterval
+    public var breakSeconds: TimeInterval
+    public var netSeconds: TimeInterval
+    public var roundedSeconds: TimeInterval
+    public var includedSeconds: TimeInterval
+    public var invoicedSeconds: TimeInterval
+    public var hourlyRateCents: Int
+    public var amountCents: Int
+    public var entryIds: [Int64]
+    public var nonBillableSeconds: TimeInterval = 0
+    public var nonBillableEntryIds: [Int64] = []
+    public var hadRateChange: Bool = false
+
+    /// Does rounding, a pause, the bundle or a rate change make this line worth
+    /// a closer look?
+    public var hasDeviation: Bool {
+        breakSeconds > 0.5
+            || includedSeconds > 0.5
+            || abs(roundedSeconds - netSeconds) > 0.5
+            || hadRateChange
+            || nonBillableSeconds > 0.5
+    }
+}
+
 /// The invoice before a number is allocated: the same figures the document will
 /// show, for the preview and for picking the customers to list. Computing a draft
 /// never writes anything.
@@ -233,6 +264,10 @@ public struct InvoiceDraft: Sendable {
     public var vatRatePercent: Int
     public var vatCents: Int
     public var currency: Currency
+    public var breakdowns: [InvoiceLineBreakdown] = []
+    public var includedSeconds: TimeInterval = 0
+    public var includedUsedSeconds: TimeInterval = 0
+    public var nonBillableSeconds: TimeInterval = 0
 
     public var totalCents: Int { subtotalCents + vatCents }
     public var hasAmounts: Bool { subtotalCents != 0 || vatCents != 0 }
@@ -379,6 +414,10 @@ public enum Invoicing {
         var subtotalCents: Int
         var vatCents: Int
         var netSeconds: TimeInterval
+        var breakdowns: [InvoiceLineBreakdown] = []
+        var includedSeconds: TimeInterval = 0
+        var includedUsedSeconds: TimeInterval = 0
+        var nonBillableSeconds: TimeInterval = 0
     }
 
     /// The same figures the document will show, without allocating a number or
@@ -403,7 +442,30 @@ public enum Invoicing {
             subtotalCents: computed.subtotalCents,
             vatRatePercent: computed.profile.vatRatePercent,
             vatCents: computed.vatCents,
-            currency: computed.profile.currency
+            currency: computed.profile.currency,
+            breakdowns: computed.breakdowns,
+            includedSeconds: computed.includedSeconds,
+            includedUsedSeconds: computed.includedUsedSeconds,
+            nonBillableSeconds: computed.nonBillableSeconds
+        )
+    }
+
+    /// A concept document with the same figures as the draft, without allocating
+    /// a number or writing anything. Its number field reads "CONCEPT".
+    public static func previewDocument(
+        store: Store,
+        profileId: Int64,
+        period: DateRange,
+        poNumber: String? = nil,
+        now: Date = Date(),
+        calendar: Calendar = Formatting.calendar
+    ) throws -> Invoice {
+        let computed = try compute(
+            store: store, profileId: profileId, period: period, now: now, calendar: calendar
+        )
+        return assemble(
+            computed, number: "CONCEPT", poNumber: poNumber, issuedAt: now,
+            isCredit: false, creditFor: nil, calendar: calendar
         )
     }
 
@@ -486,10 +548,8 @@ public enum Invoicing {
         }
         try store.ensureNoOverlappingInvoice(profileId: profileId, periodStart: period.start, periodEnd: period.end)
         guard let profile = try store.profile(id: profileId),
-              let retainer = try store.retainer(profileId: profileId), retainer.isSet,
-              retainer.coversMonth(containing: period.start, calendar: calendar),
-              retainer.recurrence.billingMonths(calendar: calendar)
-                .contains(calendar.component(.month, from: period.start))
+              let retainer = try store.retainer(profileId: profileId),
+              retainer.bills(in: period, calendar: calendar)
         else { return nil }
         let sender = try store.invoiceSettings()
         let missing = missingRequiredFields(profile: profile, sender: sender)
@@ -498,17 +558,7 @@ public enum Invoicing {
                 "cannot issue an invoice: fill in \(missing.joined(separator: ", ")) first"
             )
         }
-        let lines = [InvoiceLine(
-            label: retainer.label,
-            seconds: 0,
-            hourlyRateCents: 0,
-            amountCents: retainer.amountCents,
-            quantity: 1,
-            unit: nil,
-            unitRateCents: retainer.amountCents
-        )]
-        let subtotal = retainer.amountCents
-        let vat = Int((Double(subtotal) * Double(max(0, profile.vatRatePercent)) / 100).rounded())
+        let (lines, subtotal, vat) = fixedFigures(profile: profile, retainer: retainer)
         return try store.storeInvoice(
             profileId: profileId,
             periodStart: period.start,
@@ -543,6 +593,64 @@ public enum Invoicing {
         }.invoice
     }
 
+    /// A fixed-fee concept for reports and pre-flight, without allocating a
+    /// number. Uses the same figures as `fixedInvoice`.
+    public static func fixedInvoicePreview(
+        store: Store,
+        profileId: Int64,
+        period: DateRange,
+        now: Date = Date(),
+        calendar: Calendar = Formatting.calendar
+    ) throws -> Invoice? {
+        guard let profile = try store.profile(id: profileId),
+              let retainer = try store.retainer(profileId: profileId),
+              retainer.bills(in: period, calendar: calendar) else { return nil }
+        let sender = try store.invoiceSettings()
+        let missing = missingRequiredFields(profile: profile, sender: sender)
+        guard missing.isEmpty else {
+            throw TrackerError.invalidRange(
+                "cannot prepare an invoice: fill in \(missing.joined(separator: ", ")) first"
+            )
+        }
+        let (lines, subtotal, vat) = fixedFigures(profile: profile, retainer: retainer)
+        let dueAt = calendar.date(byAdding: .day, value: max(0, sender.paymentTermDays), to: now) ?? now
+        return Invoice(
+            number: "CONCEPT",
+            poNumber: profile.poNumber,
+            sender: sender,
+            profile: profile,
+            periodStart: period.start,
+            periodEnd: period.end,
+            issuedAt: now,
+            dueAt: dueAt,
+            lines: lines,
+            netSeconds: 0,
+            expensesCents: 0,
+            subtotalCents: subtotal,
+            vatRatePercent: profile.vatRatePercent,
+            vatCents: vat,
+            totalCents: subtotal + vat,
+            currency: profile.currency,
+            isCredit: false,
+            creditForNumber: nil
+        )
+    }
+
+    private static func fixedFigures(profile: Profile, retainer: Retainer) -> ([InvoiceLine], Int, Int) {
+        let lines = [InvoiceLine(
+            label: retainer.label,
+            seconds: 0,
+            hourlyRateCents: 0,
+            amountCents: retainer.amountCents,
+            quantity: 1,
+            unit: nil,
+            unitRateCents: retainer.amountCents
+        )]
+        let subtotal = retainer.amountCents
+        let vat = Int((Double(subtotal) * Double(max(0, profile.vatRatePercent)) / 100).rounded())
+        return (lines, subtotal, vat)
+    }
+
     /// The clients whose retainer should be billed for this period's month, in
     /// name order. Handy for scripting a batch of fixed invoices.
     public static func fixedInvoiceCandidates(
@@ -551,11 +659,8 @@ public enum Invoicing {
         calendar: Calendar = Formatting.calendar
     ) throws -> [Profile] {
         try store.profiles().filter { profile in
-            guard let retainer = try store.retainer(profileId: profile.id), retainer.isSet,
-                  retainer.coversMonth(containing: period.start, calendar: calendar),
-                  retainer.recurrence.billingMonths(calendar: calendar)
-                    .contains(calendar.component(.month, from: period.start))
-            else { return false }
+            guard let retainer = try store.retainer(profileId: profile.id),
+                  retainer.bills(in: period, calendar: calendar) else { return false }
             return true
         }
     }
@@ -668,46 +773,213 @@ public enum Invoicing {
             now: now,
             calendar: calendar
         )
-
-        let rate = profile.hourlyRateCents
+        let entries = try store.entries(from: period.start, to: period.end, profileId: profileId)
         let rules = profile.billingRules
-        func amount(_ seconds: TimeInterval) -> Int {
-            guard rate > 0 else { return 0 }
+        let rateChanges = try store.rateChanges(profileId: profileId)
+        let effectivePeriod = report.range
+
+        var projectLabels: [Int64: String] = [:]
+        func projectLabel(_ id: Int64?) throws -> String {
+            guard let id else { return "(no project)" }
+            if let cached = projectLabels[id] { return cached }
+            let label = try store.project(id: id)?.label ?? "(no project)"
+            projectLabels[id] = label
+            return label
+        }
+        func amount(_ seconds: TimeInterval, _ rate: Int) -> Int {
+            guard rate > 0, seconds > 0 else { return 0 }
             return Int((seconds / 3600 * Double(rate)).rounded())
         }
 
-        // The automatic break deduction is already folded into these net hours;
-        // the invoice never shows it as its own line. Billing rules round each
-        // line's invoiced time; with no rules set the hours are untouched.
-        var lines = report.byProjectNet
-            .filter { $0.total > 0 }
-            .map { item in
-                let seconds = rules.roundingMinutes > 0 ? rules.rounded(item.total) : item.total
-                return InvoiceLine(
-                    label: item.label,
-                    seconds: seconds,
-                    hourlyRateCents: rate,
-                    amountCents: amount(seconds)
-                )
+        // Worked seconds per day include non-billable blocks too, so the
+        // automatic break is shared over the whole day just like the report.
+        var dayWorkTotal: [Date: TimeInterval] = [:]
+        for entry in entries where entry.kind == .work {
+            let day = calendar.startOfDay(for: entry.startedAt)
+            dayWorkTotal[day, default: 0] += entry.duration(now: now)
+        }
+
+        struct BucketKey: Hashable {
+            var projectId: Int64?
+            var rateCents: Int
+        }
+        struct Bucket {
+            var label: String
+            var projectId: Int64?
+            var rateCents: Int
+            var recordedSeconds: TimeInterval = 0
+            var breakSeconds: TimeInterval = 0
+            var netSeconds: TimeInterval = 0
+            var entryIds: [Int64] = []
+            var hadRateChange: Bool = false
+        }
+        var buckets: [BucketKey: Bucket] = [:]
+        var nonBillableByProject: [Int64?: (seconds: TimeInterval, ids: [Int64])] = [:]
+        var nonBillableTotal: TimeInterval = 0
+        var travelSeconds: [EntryKind: TimeInterval] = [:]
+
+        func addNonBillable(_ projectId: Int64?, seconds: TimeInterval, id: Int64) {
+            guard seconds > 0 else { return }
+            nonBillableTotal += seconds
+            var item = nonBillableByProject[projectId] ?? (0, [])
+            item.seconds += seconds
+            item.ids.append(id)
+            nonBillableByProject[projectId] = item
+        }
+
+        for entry in entries {
+            guard entry.kind != .pause else { continue }
+            let duration = entry.duration(now: now)
+            if entry.kind == .work {
+                let day = calendar.startOfDay(for: entry.startedAt)
+                let dayTotal = dayWorkTotal[day] ?? 0
+                let automatic = dayTotal > 0
+                    ? (report.breakByProfileDay[ProfileDay(profileId: profileId, day: day)] ?? 0) * duration / dayTotal
+                    : 0
+                let net = max(0, duration - automatic)
+                if !entry.billable {
+                    addNonBillable(entry.projectId, seconds: net, id: entry.id)
+                    continue
+                }
+                let rate = profile.effectiveRateCents(on: entry.startedAt, changes: rateChanges)
+                let key = BucketKey(projectId: entry.projectId, rateCents: rate)
+                var bucket: Bucket
+                if let existing = buckets[key] {
+                    bucket = existing
+                } else {
+                    bucket = Bucket(
+                        label: try projectLabel(entry.projectId),
+                        projectId: entry.projectId,
+                        rateCents: rate
+                    )
+                }
+                bucket.recordedSeconds += entry.grossDuration(now: now)
+                bucket.breakSeconds += entry.breakDuration + automatic + entry.idleDuration(now: now)
+                bucket.netSeconds += net
+                bucket.entryIds.append(entry.id)
+                if rate != profile.hourlyRateCents { bucket.hadRateChange = true }
+                buckets[key] = bucket
+            } else {
+                if !entry.billable {
+                    addNonBillable(entry.projectId, seconds: duration, id: entry.id)
+                    continue
+                }
+                guard profile.isBillable(kind: entry.kind) else { continue }
+                travelSeconds[entry.kind, default: 0] += duration
             }
-        // A minimum number of billable hours, topped up as its own line.
-        if rules.minimumMinutes > 0, rate > 0 {
-            let worked = lines.reduce(0) { $0 + $1.seconds }
+        }
+
+        let includedSeconds = includedBundleSeconds(profile: profile, period: effectivePeriod, calendar: calendar)
+        let sortedKeys = buckets.keys.sorted { lhs, rhs in
+            let left = buckets[lhs]!
+            let right = buckets[rhs]!
+            let order = left.label.localizedCaseInsensitiveCompare(right.label)
+            if order != .orderedSame { return order == .orderedAscending }
+            if left.projectId != right.projectId {
+                return (left.projectId ?? 0) < (right.projectId ?? 0)
+            }
+            return left.rateCents < right.rateCents
+        }
+
+        var lines: [InvoiceLine] = []
+        var breakdowns: [InvoiceLineBreakdown] = []
+        var allowanceLeft = includedSeconds
+        var includedUsed: TimeInterval = 0
+        var attachedNonBillable = Set<Int64?>()
+
+        for key in sortedKeys {
+            guard let bucket = buckets[key] else { continue }
+            let rounded = rules.roundingMinutes > 0 ? rules.rounded(bucket.netSeconds) : bucket.netSeconds
+            let included = min(allowanceLeft, rounded)
+            allowanceLeft -= included
+            includedUsed += included
+            let extra = max(0, rounded - included)
+            let lineAmount = amount(extra, key.rateCents)
+            let label = includedSeconds > 0 && extra > 0
+                ? "\(bucket.label) — additional hours"
+                : bucket.label
+            var breakdown = InvoiceLineBreakdown(
+                id: "\(key.projectId.map(String.init) ?? "none")-\(key.rateCents)",
+                label: bucket.label,
+                projectId: key.projectId,
+                recordedSeconds: bucket.recordedSeconds,
+                breakSeconds: bucket.breakSeconds,
+                netSeconds: bucket.netSeconds,
+                roundedSeconds: rounded,
+                includedSeconds: included,
+                invoicedSeconds: extra,
+                hourlyRateCents: key.rateCents,
+                amountCents: lineAmount,
+                entryIds: bucket.entryIds,
+                hadRateChange: bucket.hadRateChange
+            )
+            if !attachedNonBillable.contains(key.projectId),
+               let excluded = nonBillableByProject[key.projectId] {
+                breakdown.nonBillableSeconds = excluded.seconds
+                breakdown.nonBillableEntryIds = excluded.ids
+                attachedNonBillable.insert(key.projectId)
+            }
+            breakdowns.append(breakdown)
+            if extra > 0 {
+                lines.append(InvoiceLine(
+                    label: label,
+                    seconds: extra,
+                    hourlyRateCents: key.rateCents,
+                    amountCents: lineAmount
+                ))
+            }
+        }
+        if includedUsed > 0.5 {
+            lines.insert(InvoiceLine(
+                label: "Included hours",
+                seconds: includedUsed,
+                hourlyRateCents: 0,
+                amountCents: 0
+            ), at: 0)
+        }
+        for (projectId, excluded) in nonBillableByProject.sorted(by: { ($0.key ?? 0) < ($1.key ?? 0) }) {
+            guard !attachedNonBillable.contains(projectId) else { continue }
+            let label = try projectLabel(projectId)
+            breakdowns.append(InvoiceLineBreakdown(
+                id: "not-billed-\(projectId.map(String.init) ?? "none")",
+                label: "\(label) · not billed",
+                projectId: projectId,
+                recordedSeconds: excluded.seconds,
+                breakSeconds: 0,
+                netSeconds: 0,
+                roundedSeconds: 0,
+                includedSeconds: 0,
+                invoicedSeconds: 0,
+                hourlyRateCents: 0,
+                amountCents: 0,
+                entryIds: [],
+                nonBillableSeconds: excluded.seconds,
+                nonBillableEntryIds: excluded.ids
+            ))
+        }
+
+        // Minimum billing tops up the timed lines (included bundle hours do not
+        // count as paid time).
+        if rules.minimumMinutes > 0 {
+            let worked = lines
+                .filter { $0.label != "Included hours" && $0.seconds > 0 }
+                .reduce(0) { $0 + $1.seconds }
             let minimum = TimeInterval(rules.minimumMinutes) * 60
             if worked < minimum {
                 let short = minimum - worked
                 lines.append(InvoiceLine(
                     label: "Minimum billing",
                     seconds: short,
-                    hourlyRateCents: rate,
-                    amountCents: amount(short)
+                    hourlyRateCents: profile.hourlyRateCents,
+                    amountCents: amount(short, profile.hourlyRateCents)
                 ))
             }
         }
+
         // Travel and commute get their own line, at their own rate. A commute
         // without a rate stays off the invoice; its time is still recorded.
         for kind in [EntryKind.travel, .commute] {
-            let seconds = report.byKind[kind] ?? 0
+            let seconds = travelSeconds[kind] ?? 0
             guard seconds > 0, profile.isBillable(kind: kind) else { continue }
             let kindRate = profile.rateCents(for: kind)
             guard kindRate > 0 else { continue }
@@ -718,8 +990,10 @@ public enum Invoicing {
                 amountCents: profile.amountCents(for: seconds, rateCents: kindRate)
             ))
         }
-        // A retainer is a fixed monthly amount, added automatically.
-        if let retainer = try store.retainer(profileId: profileId), retainer.isSet {
+
+        // The retainer only lands in its recurrence month and before its end.
+        if let retainer = try store.retainer(profileId: profileId),
+           retainer.bills(in: effectivePeriod, calendar: calendar) {
             lines.append(InvoiceLine(
                 label: retainer.label,
                 seconds: 0,
@@ -730,6 +1004,7 @@ public enum Invoicing {
                 unitRateCents: retainer.amountCents
             ))
         }
+
         // Billable expenses and mileage for the same period become their own
         // lines, on top of the hours.
         let expenses = try store.expenses(profileId: profileId, from: period.start, to: period.end)
@@ -745,23 +1020,25 @@ public enum Invoicing {
                 unitRateCents: expense.unitRateCents
             )
         })
+
         // Evening and weekend surcharges, as their own line. Their amount is a
         // percentage of the hours, so they carry no quantity of their own.
+        let rate = profile.hourlyRateCents
         if rules.isActive, rate > 0,
            rules.eveningSurchargePercent > 0 || rules.weekendSurchargePercent > 0 {
-            let entries = try store.entries(from: period.start, to: period.end, profileId: profileId)
             let extra = Billing.surchargeSeconds(entries: entries, rules: rules, now: now, calendar: calendar)
             func surcharge(_ seconds: TimeInterval, percent: Int, label: String) {
                 guard percent > 0, seconds > 0 else { return }
-                let amount = Int((Double(amount(seconds)) * Double(percent) / 100).rounded())
+                let base = Int((seconds / 3600 * Double(rate)).rounded())
+                let surchargeAmount = Int((Double(base) * Double(percent) / 100).rounded())
                 lines.append(InvoiceLine(
                     label: "\(label) surcharge (\(percent)%)",
                     seconds: 0,
                     hourlyRateCents: 0,
-                    amountCents: amount,
+                    amountCents: surchargeAmount,
                     quantity: 1,
                     unit: nil,
-                    unitRateCents: amount
+                    unitRateCents: surchargeAmount
                 ))
             }
             surcharge(extra.evening, percent: rules.eveningSurchargePercent, label: "Evening")
@@ -783,14 +1060,49 @@ public enum Invoicing {
         return Computed(
             profile: profile,
             sender: sender,
-            period: report.range,
+            period: effectivePeriod,
             lines: lines,
-            grossSeconds: report.total,
+            grossSeconds: max(0, report.total - nonBillableTotal),
             expensesCents: expensesTotal,
             subtotalCents: subtotal,
             vatCents: vat,
-            netSeconds: lines.reduce(0) { $0 + max(0, $1.seconds) }
+            netSeconds: lines.reduce(0) { $0 + max(0, $1.seconds) },
+            breakdowns: breakdowns,
+            includedSeconds: includedSeconds,
+            includedUsedSeconds: includedUsed,
+            nonBillableSeconds: nonBillableTotal
         )
+    }
+
+    /// Bundle seconds available in an arbitrary period, prorated to the overlap
+    /// with each calendar month and cut off before the agreement start day.
+    public static func includedBundleSeconds(
+        profile: Profile,
+        period: DateRange,
+        calendar: Calendar = Formatting.calendar
+    ) -> TimeInterval {
+        guard profile.includedMinutesPerMonth > 0 else { return 0 }
+        let agreementStart = profile.agreementStartedAt.map { calendar.startOfDay(for: $0) }
+        if let agreementStart, calendar.startOfDay(for: period.start) < agreementStart {
+            return 0
+        }
+        var cursor = calendar.dateInterval(of: .month, for: period.start)?.start ?? period.start
+        var total: TimeInterval = 0
+        var guardCount = 0
+        while cursor < period.end, guardCount < 120 {
+            guardCount += 1
+            guard let month = calendar.dateInterval(of: .month, for: cursor) else { break }
+            let start = max(period.start, max(month.start, agreementStart ?? month.start))
+            let end = min(period.end, month.end)
+            let monthLength = month.end.timeIntervalSince(month.start)
+            if end > start, monthLength > 0 {
+                total += TimeInterval(profile.includedMinutesPerMonth * 60)
+                    * end.timeIntervalSince(start) / monthLength
+            }
+            guard month.end > cursor else { break }
+            cursor = month.end
+        }
+        return total
     }
 
     /// Turns the computed figures into an `Invoice`. A credit flips every amount,

@@ -115,7 +115,18 @@ public struct InvoiceHours: Equatable, Sendable, Codable {
     ) throws -> InvoiceHours {
         var projectCache: [Int64: Project] = [:]
         var lines: [Line] = []
+        let profile = try store.profile(id: profileId)
+        var workTotalByDay: [Date: TimeInterval] = [:]
+        var billableWorkByDay: [Date: TimeInterval] = [:]
         for entry in try store.entries(from: from, to: to, profileId: profileId) {
+            let day = calendar.startOfDay(for: entry.startedAt)
+            let duration = entry.duration(now: now)
+            guard entry.kind != .pause else { continue }
+            if entry.kind == .work {
+                workTotalByDay[day, default: 0] += duration
+                if entry.billable { billableWorkByDay[day, default: 0] += duration }
+            }
+            guard entry.billable, profile?.isBillable(kind: entry.kind) != false else { continue }
             let label: String
             switch entry.kind {
             case .work:
@@ -135,13 +146,15 @@ public struct InvoiceHours: Equatable, Sendable, Codable {
                 label = "Travel time"
             case .commute:
                 label = "Commute"
+            case .pause:
+                continue
             }
             lines.append(Line(
-                day: calendar.startOfDay(for: entry.startedAt),
+                day: day,
                 start: entry.startedAt,
                 end: entry.endedAt,
                 label: label,
-                seconds: entry.duration(now: now),
+                seconds: duration,
                 note: entry.note
             ))
         }
@@ -149,10 +162,15 @@ public struct InvoiceHours: Equatable, Sendable, Codable {
             store: store, from: from, to: to, profileId: profileId, now: now, calendar: calendar
         )
         for (key, seconds) in deductions {
+            let dayTotal = workTotalByDay[key.day] ?? 0
+            guard dayTotal > 0 else { continue }
+            let billable = billableWorkByDay[key.day] ?? 0
+            let share = min(billable, seconds * billable / dayTotal)
+            guard share > 0.5 else { continue }
             lines.append(Line(
                 day: key.day,
                 label: "Break deduction",
-                seconds: -seconds,
+                seconds: -share,
                 isBreakDeduction: true
             ))
         }
@@ -557,15 +575,18 @@ private final class InvoicePageView: NSView {
         }
 
         var rightY = top
-        let title = invoice.isCredit ? "CREDIT INVOICE" : "INVOICE"
+        let isConcept = invoice.number == "CONCEPT"
+        let title = isConcept ? "CONCEPT" : (invoice.isCredit ? "CREDIT INVOICE" : "INVOICE")
         rightY += draw(title, x: rightX - 240, y: rightY, width: 240, font: .boldSystemFont(ofSize: 22), color: palette.accent, alignment: .right, kern: 3)
         rightY += 8
 
         // A credit note points at the invoice it changes; the Belastingdienst
         // asks for that reference on any document that amends an earlier one.
-        var meta: [(String, String)] = invoice.isCredit
-            ? [("Credit number", invoice.number)]
-            : [("Invoice number", invoice.number)]
+        var meta: [(String, String)] = isConcept
+            ? [("Status", "No number assigned")]
+            : (invoice.isCredit
+                ? [("Credit number", invoice.number)]
+                : [("Invoice number", invoice.number)])
         if invoice.isCredit, let original = invoice.creditForNumber {
             meta.append(("Credits invoice", original))
         }

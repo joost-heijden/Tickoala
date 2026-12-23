@@ -16,6 +16,9 @@ struct MainWindow: View {
 
     @State private var search = ""
     @State private var onboardingMode: StartMode = .manual
+    /// Recent projects keep their order while Today is open, so starting one
+    /// never moves the next row under the pointer.
+    @State private var recentOrder: [AppModel.QuickStart] = []
 
     private enum StartMode: String, CaseIterable, Identifiable {
         case manual, automatic
@@ -45,6 +48,15 @@ struct MainWindow: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .tickoalaWindowBackground()
+        .onAppear { snapshotRecentOrder() }
+    }
+
+    private func snapshotRecentOrder() {
+        let favorites = model.favoriteStarts
+        let recents = model.recentStarts.filter { recent in
+            !favorites.contains(where: { $0.id == recent.id })
+        }
+        recentOrder = Array((favorites + recents).prefix(6))
     }
 
     private var header: some View {
@@ -164,9 +176,21 @@ struct MainWindow: View {
                     .font(.system(size: 40, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
-                Text("Start a recent project or pick a customer below.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                if let suggestion = model.temporarySuggestion {
+                    HStack(spacing: 8) {
+                        Text("Continue with \(suggestion.label)")
+                            .font(.callout)
+                            .lineLimit(1)
+                        Button("Continue") { model.resumeTemporary() }
+                            .controlSize(.small)
+                        Button("Not now") { model.dismissTemporarySuggestion() }
+                            .controlSize(.small)
+                    }
+                } else {
+                    Text("Start a recent project or pick a customer below.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
     }
@@ -178,9 +202,14 @@ struct MainWindow: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("\(item.profile.name) · \(item.project?.label ?? "no project")")
                             .font(.headline)
-                        Text("Working since \(Formatting.clock(item.runningEntry?.startedAt ?? Date()))")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text("Working since \(Formatting.clock(item.runningEntry?.startedAt ?? Date()))")
+                            if let remaining = item.includedRemainingSeconds {
+                                Text("· Bundle \(Formatting.duration(remaining)) left")
+                            }
+                        }
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                     }
                     Spacer()
                     Circle()
@@ -195,6 +224,9 @@ struct MainWindow: View {
                 HStack(spacing: 8) {
                     Button("Pause") { model.pause(profileId: item.profile.id) }
                     Button("Stop") { model.stop(profileId: item.profile.id) }
+                    Button("Assign last minutes…") {
+                        model.showReassignSheet = true
+                    }
                     Spacer()
                     Button("Today \(Formatting.duration(item.todayTotal))") {
                         onOpenHoursFor?(item.profile.id)
@@ -230,11 +262,7 @@ struct MainWindow: View {
 
     @ViewBuilder
     private var recentWork: some View {
-        let favorites = model.favoriteStarts
-        let recents = model.recentStarts.filter { recent in
-            !favorites.contains(where: { $0.id == recent.id })
-        }
-        let starts = Array((favorites + recents).prefix(6))
+        let starts = recentOrder
         if !starts.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Recent projects")
@@ -250,24 +278,35 @@ struct MainWindow: View {
 
     private func recentRow(_ start: AppModel.QuickStart) -> some View {
         let otherRunning = model.status?.profiles.contains { $0.runningEntry != nil && $0.profile.id != start.profileId } ?? false
+        let running = model.status?.profiles.contains { item in
+            guard item.profile.id == start.profileId, let entry = item.runningEntry else { return false }
+            return start.projectId == nil || entry.projectId == start.projectId
+        } ?? false
         return HStack(spacing: 8) {
             Text(start.label)
                 .lineLimit(1)
             Spacer()
-            Button {
-                model.toggleFavoriteStart(profileId: start.profileId, projectId: start.projectId)
-            } label: {
-                Image(systemName: start.isFavorite ? "star.fill" : "star")
-                    .foregroundStyle(start.isFavorite ? Color.yellow : Color.secondary)
+            if running {
+                Label("Loopt", systemImage: "record.circle")
+                    .font(.callout)
+                    .foregroundStyle(.green)
+                    .labelStyle(.titleAndIcon)
+            } else {
+                Button {
+                    model.toggleFavoriteStart(profileId: start.profileId, projectId: start.projectId)
+                } label: {
+                    Image(systemName: start.isFavorite ? "star.fill" : "star")
+                        .foregroundStyle(start.isFavorite ? Color.yellow : Color.secondary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(start.isFavorite ? "Unpin \(start.label)" : "Pin \(start.label)")
+                .help(start.isFavorite ? "Unpin from recent projects" : "Pin as favorite")
+                Button(otherRunning ? "Switch" : "Start") {
+                    model.startQuick(profileId: start.profileId, projectId: start.projectId)
+                }
+                .controlSize(.small)
+                .help(otherRunning ? "Switch to \(start.label)" : "Start tracking \(start.label)")
             }
-            .buttonStyle(.borderless)
-            .accessibilityLabel(start.isFavorite ? "Unpin \(start.label)" : "Pin \(start.label)")
-            .help(start.isFavorite ? "Unpin from recent projects" : "Pin as favorite")
-            Button(otherRunning ? "Switch" : "Start") {
-                model.startQuick(profileId: start.profileId, projectId: start.projectId)
-            }
-            .controlSize(.small)
-            .help(otherRunning ? "Switch to \(start.label)" : "Start tracking \(start.label)")
         }
         .padding(.vertical, 3)
     }
@@ -334,6 +373,11 @@ struct MainWindow: View {
                 }
                 Text("· Week \(Formatting.duration(item.weekTotal))")
                     .foregroundStyle(.secondary)
+                if let remaining = item.includedRemainingSeconds {
+                    Text("· Bundle \(Formatting.duration(remaining)) left")
+                        .foregroundStyle(remaining > 0 ? Color.secondary : Color.orange)
+                        .help("Included hours remaining this month before extra work starts")
+                }
             }
             .font(.subheadline)
 

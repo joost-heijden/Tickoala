@@ -171,6 +171,123 @@ public final class Store {
         try database.run("UPDATE profiles SET \(assignments.joined(separator: ", ")) WHERE id = ?;", parameters)
     }
 
+    /// Stores the client agreement: how many hours are included per month and
+    /// from which day the bundle applies. Zero minutes clears the bundle.
+    public func updateAgreement(profileId: Int64, includedMinutesPerMonth: Int, startedAt: Date?) throws {
+        guard try profile(id: profileId) != nil else { throw TrackerError.unknownProfile(String(profileId)) }
+        try database.run(
+            "UPDATE profiles SET included_minutes = ?, agreement_started_at = ? WHERE id = ?;",
+            [
+                .int(Int64(max(0, includedMinutesPerMonth))),
+                startedAt.map { SQLValue.int(Int64(Formatting.calendar.startOfDay(for: $0).timeIntervalSince1970)) } ?? .null,
+                .int(profileId),
+            ]
+        )
+    }
+
+    /// Dated rate changes of one client, oldest first.
+    public func rateChanges(profileId: Int64) throws -> [RateChange] {
+        try database.query(
+            "SELECT * FROM rate_changes WHERE profile_id = ? ORDER BY effective_from ASC;",
+            [.int(profileId)]
+        ).map { row in
+            RateChange(
+                id: row.int("id") ?? 0,
+                profileId: row.int("profile_id") ?? profileId,
+                effectiveFrom: row.date("effective_from") ?? Date(timeIntervalSince1970: 0),
+                hourlyRateCents: Int(row.int("hourly_rate_cents") ?? 0)
+            )
+        }
+    }
+
+    /// All dated rates, grouped by client, so reports and invoices can resolve
+    /// each block's rate without a query per block.
+    public func allRateChanges() throws -> [Int64: [RateChange]] {
+        var result: [Int64: [RateChange]] = [:]
+        for row in try database.query("SELECT * FROM rate_changes ORDER BY effective_from ASC;") {
+            guard let profileId = row.int("profile_id") else { continue }
+            result[profileId, default: []].append(RateChange(
+                id: row.int("id") ?? 0,
+                profileId: profileId,
+                effectiveFrom: row.date("effective_from") ?? Date(timeIntervalSince1970: 0),
+                hourlyRateCents: Int(row.int("hourly_rate_cents") ?? 0)
+            ))
+        }
+        return result
+    }
+
+    /// Schedules a rate from a day. A change today or in the past also updates
+    /// the client's current rate; a future change is prepared without changing
+    /// today's rate.
+    public func setRateChange(
+        profileId: Int64,
+        hourlyRateCents: Int,
+        effectiveFrom: Date,
+        now: Date = Date()
+    ) throws {
+        guard try profile(id: profileId) != nil else { throw TrackerError.unknownProfile(String(profileId)) }
+        let day = Formatting.calendar.startOfDay(for: effectiveFrom)
+        let today = Formatting.calendar.startOfDay(for: now)
+        let rate = max(0, hourlyRateCents)
+        try database.run(
+            """
+            INSERT INTO rate_changes (profile_id, effective_from, hourly_rate_cents)
+            VALUES (?, ?, ?)
+            ON CONFLICT(profile_id, effective_from) DO UPDATE SET hourly_rate_cents = excluded.hourly_rate_cents;
+            """,
+            [.int(profileId), .int(Int64(day.timeIntervalSince1970)), .int(Int64(rate))]
+        )
+        if day <= today {
+            try database.run("UPDATE profiles SET hourly_rate_cents = ? WHERE id = ?;", [.int(Int64(rate)), .int(profileId)])
+        }
+    }
+
+    public func deleteRateChange(id: Int64) throws {
+        try database.run("DELETE FROM rate_changes WHERE id = ?;", [.int(id)])
+    }
+
+    public func effectiveRateCents(profileId: Int64, on date: Date) throws -> Int {
+        guard let profile = try profile(id: profileId) else { return 0 }
+        return profile.effectiveRateCents(on: date, changes: try rateChanges(profileId: profileId))
+    }
+
+    /// The single pending temporary switch, if any.
+    public func temporarySwitch() throws -> TemporarySwitch? {
+        guard let row = try database.query("SELECT * FROM temporary_switches WHERE id = 1;").first,
+              let fromProfileId = row.int("from_profile_id"),
+              let toProfileId = row.int("to_profile_id") else { return nil }
+        return TemporarySwitch(
+            fromProfileId: fromProfileId,
+            fromProjectId: row.int("from_project_id"),
+            toProfileId: toProfileId,
+            createdAt: row.date("created_at") ?? Date()
+        )
+    }
+
+    public func saveTemporarySwitch(_ item: TemporarySwitch) throws {
+        try database.run(
+            """
+            INSERT INTO temporary_switches (id, from_profile_id, from_project_id, to_profile_id, created_at)
+            VALUES (1, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                from_profile_id = excluded.from_profile_id,
+                from_project_id = excluded.from_project_id,
+                to_profile_id = excluded.to_profile_id,
+                created_at = excluded.created_at;
+            """,
+            [
+                .int(item.fromProfileId),
+                item.fromProjectId.map { SQLValue.int($0) } ?? .null,
+                .int(item.toProfileId),
+                .int(Int64(item.createdAt.timeIntervalSince1970)),
+            ]
+        )
+    }
+
+    public func clearTemporarySwitch() throws {
+        try database.run("DELETE FROM temporary_switches;")
+    }
+
     /// Records the break rule of a client.
     public func updateBreakRule(profileId: Int64, rule: BreakRule) throws {
         guard rule.minutes >= 0, rule.thresholdMinutes >= 0 else {
@@ -284,6 +401,7 @@ public final class Store {
         // Order matters when inserting again: parents before children.
         let queries: [(String, String)] = [
             ("profiles", "SELECT * FROM profiles WHERE id = ?;"),
+            ("rate_changes", "SELECT * FROM rate_changes WHERE profile_id = ?;"),
             ("projects", "SELECT * FROM projects WHERE profile_id = ?;"),
             ("time_entries", "SELECT * FROM time_entries WHERE profile_id = ?;"),
             ("expenses", "SELECT * FROM expenses WHERE profile_id = ?;"),
@@ -515,14 +633,16 @@ public final class Store {
         status: EntryStatus,
         source: EntrySource,
         kind: EntryKind = .work,
+        billable: Bool = true,
         note: String?
     ) throws -> TimeEntry {
         let now = Date()
         let idle = max(0, idleSeconds)
+        let effectiveBillable = billable && kind != .pause
         let id = try database.run(
             """
-            INSERT INTO time_entries (profile_id, project_id, started_at, ended_at, break_started_at, break_ended_at, idle_seconds, tags, imported_tags, status, source, kind, note, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            INSERT INTO time_entries (profile_id, project_id, started_at, ended_at, break_started_at, break_ended_at, idle_seconds, tags, imported_tags, status, source, kind, billable, note, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """,
             [
                 .int(profileId),
@@ -537,6 +657,7 @@ public final class Store {
                 .text(status.rawValue),
                 .text(source.rawValue),
                 .text(kind.rawValue),
+                .int(effectiveBillable ? 1 : 0),
                 note.map { SQLValue.text($0) } ?? .null,
                 .int(Int64(now.timeIntervalSince1970)),
                 .int(Int64(now.timeIntervalSince1970)),
@@ -545,7 +666,7 @@ public final class Store {
         return TimeEntry(
             id: id, profileId: profileId, projectId: projectId, startedAt: startedAt, endedAt: endedAt,
             breakStartedAt: breakStartedAt, breakEndedAt: breakEndedAt, idleSeconds: idle, tags: tags,
-            importedTags: importedTags, status: status, source: source, kind: kind, note: note,
+            importedTags: importedTags, status: status, source: source, kind: kind, billable: effectiveBillable, note: note,
             createdAt: now, updatedAt: now
         )
     }
@@ -638,6 +759,7 @@ public final class Store {
         importedTags: [String]? = nil,
         status: EntryStatus? = nil,
         kind: EntryKind? = nil,
+        billable: Bool? = nil,
         note: String?? = nil
     ) throws {
         guard try entry(id: id) != nil else { throw TrackerError.unknownEntry(id) }
@@ -683,6 +805,10 @@ public final class Store {
             assignments.append("kind = ?")
             parameters.append(.text(kind.rawValue))
         }
+        if let billable {
+            assignments.append("billable = ?")
+            parameters.append(.int(billable ? 1 : 0))
+        }
         if let note {
             assignments.append("note = ?")
             parameters.append(note.map { SQLValue.text($0) } ?? .null)
@@ -717,6 +843,7 @@ public final class Store {
             status: entry.status,
             source: entry.source,
             kind: entry.kind,
+            billable: entry.billable,
             note: entry.note
         )
     }
@@ -1058,7 +1185,9 @@ public final class Store {
             presenceRadiusMeters: Int(row.int("presence_radius_m") ?? 150),
             kmRateCents: Int(row.int("km_rate_cents") ?? 0),
             travelRateCents: Int(row.int("travel_rate_cents") ?? 0),
-            commuteRateCents: Int(row.int("commute_rate_cents") ?? 0)
+            commuteRateCents: Int(row.int("commute_rate_cents") ?? 0),
+            includedMinutesPerMonth: Int(row.int("included_minutes") ?? 0),
+            agreementStartedAt: row.date("agreement_started_at")
         )
     }
 
@@ -1088,6 +1217,7 @@ public final class Store {
             status: EntryStatus(rawValue: row.string("status") ?? "") ?? .open,
             source: EntrySource(rawValue: row.string("source") ?? "") ?? .manual,
             kind: EntryKind(rawValue: row.string("kind") ?? "") ?? .work,
+            billable: row.bool("billable"),
             note: row.string("note"),
             createdAt: row.date("created_at") ?? Date(timeIntervalSince1970: 0),
             updatedAt: row.date("updated_at") ?? Date(timeIntervalSince1970: 0)

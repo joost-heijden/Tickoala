@@ -18,7 +18,7 @@ public enum Billing {
         guard rules.isActive else { return (0, 0) }
         var evening: TimeInterval = 0
         var weekend: TimeInterval = 0
-        for entry in entries where entry.kind == .work {
+        for entry in entries where entry.kind == .work && entry.billable {
             let start = entry.startedAt
             let end = entry.endedAt ?? (entry.status == .running ? now : entry.startedAt)
             guard end > start else { continue }

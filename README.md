@@ -69,9 +69,25 @@ just uses that.
 - **Travel time as its own line** — record a block as work, client travel or the
   commute, each with its own rate — see [Travel time](#travel-time)
 - **Retainers** — a fixed amount per client (monthly, quarterly or yearly),
-  optionally with an end date, put on the invoice automatically; a support
-  contract with no tracked hours can be billed on its own with
-  `tickoala retainer render-invoices` — see [Retainers](#retainers)
+  optionally with an end date, put on the invoice automatically; end dates and
+  recurrence months are respected, and a support contract with no tracked hours
+  can be billed on its own with `tickoala retainer render-invoices` — see
+  [Retainers](#retainers)
+- **Concept invoice preview** — see the exact customer version marked **CONCEPT**
+  with per-project recorded time, pauses, rounding, bundle hours and rate; click
+  a difference to open its blocks. Only **Definitief maken** allocates a number
+- **Reassign the last minutes** — split the tail of the running block onto another
+  client with a preview, and let the original project continue; one ⌘Z undoes it
+- **Temporary switch** — remember the interrupted project and offer to continue
+  it after the other timer stops
+- **Client agreements** — included hours per month with a start date and dated
+  rate changes; extra hours are billed automatically and Today shows the bundle
+  still left
+- **Day check** — check all clients for overlap, missing ends, very short blocks
+  and gaps; optionally suggest gap labels from the local calendar, and fill a gap
+  only after confirming pause, internal work or client work
+- **Non-billable work** — mark a block not to invoice; it stays in the workweek
+  and the effective hourly rate per client shows what was actually earned
 - **Holidays and vacation** — mark non-working days; the workday end no longer
   cuts them off — see [Holidays and vacation](#holidays-and-vacation)
 - **UBL/Peppol export** — the invoice as a UBL 2.1 file for your bookkeeping —
@@ -589,6 +605,9 @@ tickoala retainer render-invoices --month 2026-01              # report what wou
 tickoala retainer render-invoices --month 2026-01 --out ~/Desktop/invoices
 ```
 
+Without `--out`, `render-invoices` only shows a number-free concept and never
+allocates an invoice number. With `--out` it issues and saves the PDF.
+
 Without `--profile` it does every client whose retainer covers that month; running
 it twice reuses the same number, so it is safe in a monthly cron.
 
@@ -737,6 +756,9 @@ tickoala status                 # also --json
 tickoala report week            # or day / month, with --date and --profile
 tickoala profile list           # clients, with their hourly rate
 tickoala rate set --profile "Acme" --rate 87.50
+tickoala rate set --profile "Acme" --rate 110 --from 2027-01-01  # future dated rate
+tickoala rate changes --profile "Acme"
+tickoala agreement set --profile "Acme" --included 4:00 --starts 2026-12-01
 tickoala project edit --profile "Acme" --number 2401 --budget 80   # optional hour budget
 tickoala expense add --profile "Acme" --description "Parking" --amount 12.50
 tickoala expense add --profile "Acme" --description "Travel" --km 120 --rate 0.23
@@ -744,6 +766,11 @@ tickoala billing set --profile "Acme" --round 15 --round-up true --minimum 1:00
 tickoala retainer set --profile "Acme" --amount 1500 --description "Support contract"
 tickoala holiday add 2026-12-25 --label "Christmas"
 tickoala timer start --profile "Acme" --kind travel   # work (default), travel or commute
+tickoala timer reassign --profile "Other" --split "2026-12-10 09:48"  # preview; add --yes to save
+tickoala timer temporary --profile "Other"
+tickoala timer resume-previous
+tickoala day-review --date 2026-12-10
+tickoala entry add --profile "Acme" --start "2026-12-10 09:00" --end "2026-12-10 10:00" --non-billable
 tickoala vat --year 2026 --quarter 3   # quarterly VAT return
 tickoala entry list --period week
 tickoala entry add --number 2401 --start "2026-09-10 09:00" --end "2026-09-10 17:00"

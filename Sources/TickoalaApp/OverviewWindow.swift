@@ -99,6 +99,8 @@ struct OverviewWindow: View {
         .tickoalaWindowBackground()
         // A disappeared block (different period, deleted) must not stay selected;
         // otherwise the form points at something that no longer exists.
+        .onAppear { consumeRequestedEntry() }
+        .onChange(of: model.requestedEntryId) { _ in consumeRequestedEntry() }
         .onChange(of: model.overviewEntries.map { $0.id }) { ids in
             if let selection, !ids.contains(selection) {
                 self.selection = nil
@@ -486,7 +488,24 @@ struct OverviewWindow: View {
                                 .font(.headline)
                                 .lineLimit(1)
                                 .fixedSize()
-                                .help("Net hours × the customer's hourly rate, per currency")
+                                .help("Billable net hours × the effective rate, per currency")
+                        }
+                    }
+
+                    if let filter = model.profileFilter,
+                       let item = model.overviewByProfile.first(where: { $0.label == model.profiles.first(where: { $0.profile.id == filter })?.profile.name }) {
+                        if item.effectiveRateCents > 0 {
+                            Text("Effective \(Formatting.money(cents: item.effectiveRateCents, currency: item.currency))/h")
+                                .lineLimit(1)
+                                .fixedSize()
+                                .help("Amount earned divided by all worked hours, non-billable time included")
+                        }
+                        if item.nonBillableSeconds > 0 {
+                            Text("not billable \(Formatting.duration(item.nonBillableSeconds))")
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .fixedSize()
+                                .help("Counted in the workweek, left off invoices and VAT")
                         }
                     }
                 }
@@ -616,6 +635,14 @@ struct OverviewWindow: View {
         return nil
     }
 
+    private func consumeRequestedEntry() {
+        guard let requested = model.requestedEntryId else { return }
+        model.requestedEntryId = nil
+        if model.overviewEntries.contains(where: { $0.id == requested }) {
+            selection = requested
+        }
+    }
+
     private func addNewBlock() {
         if let profileId = preferredProfileId {
             addingFor = profileId
@@ -681,6 +708,7 @@ struct EntryEditor: View {
     @State private var tags: String
     @State private var projectId: Int64?
     @State private var kind: EntryKind
+    @State private var billable: Bool
     @State private var confirmDelete = false
     @State private var hasBreak: Bool
     @State private var pauseStart: Date
@@ -704,6 +732,7 @@ struct EntryEditor: View {
         _tags = State(initialValue: draft.tags)
         _projectId = State(initialValue: draft.projectId)
         _kind = State(initialValue: draft.kind)
+        _billable = State(initialValue: draft.billable)
         _hasBreak = State(initialValue: draft.hasBreak)
         _pauseStart = State(initialValue: draft.pauseStart)
         _pauseEnd = State(initialValue: draft.pauseEnd)
@@ -725,6 +754,7 @@ struct EntryEditor: View {
             tags: Tags.text(row.entry.tags),
             projectId: row.entry.projectId,
             kind: row.entry.kind,
+            billable: row.entry.billable,
             hasBreak: recorded,
             pauseStart: row.entry.breakStartedAt.map(Formatting.minute) ?? breakWindow.start,
             pauseEnd: row.entry.breakEndedAt.map(Formatting.minute) ?? breakWindow.end
@@ -734,7 +764,7 @@ struct EntryEditor: View {
     private var snapshot: AppModel.EntryDraft {
         AppModel.EntryDraft(
             start: start, end: end, hasEnd: hasEnd, note: note, tags: tags,
-            projectId: projectId, kind: kind, hasBreak: hasBreak,
+            projectId: projectId, kind: kind, billable: billable, hasBreak: hasBreak,
             pauseStart: pauseStart, pauseEnd: pauseEnd
         )
     }
@@ -787,6 +817,12 @@ struct EntryEditor: View {
                             Text(kind.label).tag(kind)
                         }
                     }
+                    .onChange(of: kind) { newKind in
+                        if newKind == .pause { billable = false }
+                    }
+                    Toggle("Billable (add to invoice)", isOn: $billable)
+                        .disabled(kind == .pause)
+                        .help("Turn off for internal or goodwill work: it still counts in the workweek.")
                     FormFieldStacked(label: "Note") {
                         TextField("", text: $note, axis: .vertical)
                             .lineLimit(2...4)
@@ -931,7 +967,7 @@ struct EntryEditor: View {
     }
 
     private var previewAmount: String? {
-        guard row.hourlyRateCents > 0 else { return nil }
+        guard billable, kind != .pause, row.hourlyRateCents > 0 else { return nil }
         let cents = Int((netDuration / 3600 * Double(row.hourlyRateCents)).rounded())
         return Formatting.money(cents: cents, currency: row.currency)
     }
@@ -952,6 +988,7 @@ struct EntryEditor: View {
         tags = fresh.tags
         projectId = fresh.projectId
         kind = fresh.kind
+        billable = fresh.billable
         hasBreak = fresh.hasBreak
         pauseStart = fresh.pauseStart
         pauseEnd = fresh.pauseEnd
@@ -969,7 +1006,8 @@ struct EntryEditor: View {
             note: note,
             tags: Tags.parse(tags),
             status: hasEnd ? .completed : (row.entry.status == .running ? .running : .open),
-            kind: kind
+            kind: kind,
+            billable: billable
         )
         model.entryDrafts[row.id] = nil
     }
@@ -988,6 +1026,7 @@ struct AddEntrySheet: View {
     @State private var tags = ""
     @State private var projectId: Int64?
     @State private var kind: EntryKind = .work
+    @State private var billable = true
     @State private var hasBreak = false
     @State private var pauseStart: Date
     @State private var pauseEnd: Date
@@ -1028,6 +1067,11 @@ struct AddEntrySheet: View {
                         Text(kind.label).tag(kind)
                     }
                 }
+                .onChange(of: kind) { newKind in
+                    if newKind == .pause { billable = false }
+                }
+                Toggle("Billable (add to invoice)", isOn: $billable)
+                    .disabled(kind == .pause)
                 FormField(label: "Note", labelWidth: 90) {
                     TextField("", text: $note)
                         .textFieldStyle(.roundedBorder)
@@ -1085,7 +1129,8 @@ struct AddEntrySheet: View {
             breakEnd: hasBreak ? pauseEnd : nil,
             note: note,
             tags: Tags.parse(tags),
-            kind: kind
+            kind: kind,
+            billable: billable
         )
         onClose()
     }

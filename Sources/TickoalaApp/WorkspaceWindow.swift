@@ -70,6 +70,9 @@ struct WorkspaceWindow: View {
         .sheet(isPresented: $model.showWelcomeSheet) {
             WelcomeView(model: model)
         }
+        .sheet(isPresented: $model.showReassignSheet) {
+            ReassignSheet(model: model)
+        }
         .sheet(isPresented: Binding(
             get: { model.pendingWifiProjectSelection != nil },
             set: { if !$0 { model.cancelWifiProjectSelection() } }
@@ -167,6 +170,18 @@ struct WorkspaceWindow: View {
                 HStack(spacing: 6) {
                     Button("Resume") { model.resume(profileId: paused.profile.id) }
                     Button("End workday") { model.stop(profileId: paused.profile.id) }
+                }
+                .controlSize(.small)
+            } else if let suggestion = model.temporarySuggestion {
+                Text("Continue with")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(suggestion.label)
+                    .font(.callout)
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Button("Continue") { model.resumeTemporary() }
+                    Button("Not now") { model.dismissTemporarySuggestion() }
                 }
                 .controlSize(.small)
             } else {

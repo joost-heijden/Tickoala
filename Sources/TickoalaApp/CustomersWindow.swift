@@ -208,6 +208,11 @@ private struct CustomerForm: View {
     @State private var breakThresholdMinutes = 0
     @State private var kmRateText = ""
     @State private var newProjectBudget = ""
+    @State private var includedText = ""
+    @State private var agreementHasStart = false
+    @State private var agreementStart = Date()
+    @State private var scheduleRateText = ""
+    @State private var scheduleRateDate = Date()
 
     var body: some View {
         ScrollView {
@@ -344,6 +349,71 @@ private struct CustomerForm: View {
                         }
                     }
                     Text("Break: \(model.breakRule(for: profile.id).summary)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                FormSection(title: "Included hours and rates") {
+                    FormField(label: "Included / month") {
+                        HStack(spacing: 8) {
+                            TextField("", text: $includedText, prompt: Text("e.g. 4:00, off"))
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 100)
+                                .multilineTextAlignment(.leading)
+                                .onSubmit { saveAgreement() }
+                                .onChange(of: includedText) { _ in saveAgreement() }
+                            Text("hours cover the monthly fee")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Toggle("Agreement starts on a date", isOn: $agreementHasStart)
+                        .onChange(of: agreementHasStart) { _ in saveAgreement() }
+                    if agreementHasStart {
+                        DatePicker("", selection: $agreementStart, displayedComponents: .date)
+                            .labelsHidden()
+                            .onChange(of: agreementStart) { _ in saveAgreement() }
+                    }
+                    if profile.includedMinutesPerMonth > 0 {
+                        Text("After the included hours, extra time is billed at the rate in effect on each work day. Today's remaining bundle is shown on Today.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Divider()
+                    Text("Rate changes")
+                        .font(.callout.weight(.medium))
+                    let changes = model.rateChanges(for: profile.id)
+                    if changes.isEmpty {
+                        Text("No dated changes yet; the hourly rate above applies to all work.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(changes) { change in
+                            HStack {
+                                Text(Formatting.day(change.effectiveFrom))
+                                    .monospacedDigit()
+                                Text("from this day")
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(Formatting.money(cents: change.hourlyRateCents, currency: profile.currency))/h")
+                                    .monospacedDigit()
+                            }
+                            .font(.caption)
+                        }
+                    }
+                    FormField(label: "New rate") {
+                        HStack(spacing: 6) {
+                            TextField("", text: $scheduleRateText, prompt: Text("110.00"))
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 80)
+                                .multilineTextAlignment(.leading)
+                            DatePicker("", selection: $scheduleRateDate, displayedComponents: .date)
+                                .labelsHidden()
+                            Button("Schedule") { scheduleRate() }
+                                .disabled(Formatting.parseMoneyCents(scheduleRateText.trimmingCharacters(in: .whitespaces)) == nil)
+                        }
+                    }
+                    Text("A future rate is prepared now and only applies from its start day; earlier uninvoiced work keeps its old rate.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -691,6 +761,11 @@ private struct CustomerForm: View {
         breakThresholdHours = breakRule.thresholdMinutes / 60
         breakThresholdMinutes = breakRule.thresholdMinutes % 60
         kmRateText = profile.kmRateCents > 0 ? Formatting.decimalAmount(cents: profile.kmRateCents) : ""
+        includedText = profile.includedMinutesPerMonth > 0
+            ? Formatting.duration(TimeInterval(profile.includedMinutesPerMonth) * 60)
+            : ""
+        agreementHasStart = profile.agreementStartedAt != nil
+        agreementStart = profile.agreementStartedAt ?? Date()
         loaded = true
     }
 
@@ -703,6 +778,41 @@ private struct CustomerForm: View {
         case "billingEmail": focusedField = .billingEmail
         case "name": focusedField = .name
         default: break
+        }
+    }
+
+    private func saveAgreement() {
+        guard loaded else { return }
+        let trimmed = includedText.trimmingCharacters(in: .whitespaces)
+        let minutes: Int
+        if trimmed.isEmpty {
+            minutes = 0
+        } else if let parsed = Formatting.parseHoursMinutes(trimmed) {
+            minutes = parsed
+        } else {
+            model.errorMessage = "Cannot read included hours: '\(trimmed)' (use 4:00 or 4)."
+            return
+        }
+        model.updateAgreement(
+            profileId: profile.id,
+            includedMinutesPerMonth: minutes,
+            startedAt: minutes > 0 && agreementHasStart ? agreementStart : nil
+        )
+    }
+
+    private func scheduleRate() {
+        guard loaded else { return }
+        let trimmed = scheduleRateText.trimmingCharacters(in: .whitespaces)
+        guard let cents = Formatting.parseMoneyCents(trimmed) else {
+            model.errorMessage = "Cannot read the scheduled rate: '\(trimmed)'."
+            return
+        }
+        model.setRateChange(
+            profileId: profile.id, hourlyRateCents: cents, effectiveFrom: scheduleRateDate
+        )
+        scheduleRateText = ""
+        if scheduleRateDate <= Date() {
+            rateText = Formatting.decimalAmount(cents: cents)
         }
     }
 

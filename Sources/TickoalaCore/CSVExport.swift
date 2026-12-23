@@ -26,6 +26,7 @@ public enum CSVExport {
 
         var profileCache: [Int64: Profile] = [:]
         var projectCache: [Int64: Project] = [:]
+        let rateChanges = try store.allRateChanges()
         let calendar = Formatting.calendar
 
         func profile(_ id: Int64) throws -> Profile? {
@@ -70,7 +71,9 @@ public enum CSVExport {
                     entry.endedAt.map(Formatting.clock) ?? "",
                     "",
                     Formatting.decimalHours(duration),
-                    Formatting.decimalAmount(cents: profile?.hourlyRateCents ?? 0),
+                    Formatting.decimalAmount(cents: profile?.effectiveRateCents(
+                        on: entry.startedAt, changes: rateChanges[entry.profileId] ?? []
+                    ) ?? 0),
                     (profile?.currency ?? .eur).rawValue,
                     entry.note ?? "",
                     Tags.text(entry.tags),

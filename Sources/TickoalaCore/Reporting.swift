@@ -58,9 +58,18 @@ public struct ProfileTotal: Equatable, Sendable {
     public var hourlyRateCents: Int
     public var currency: Currency
     public var amountCents: Int
+    /// Worked seconds explicitly marked not to invoice, still part of the week.
+    public var nonBillableSeconds: TimeInterval
 
     public var net: TimeInterval { max(0, total - breakDeduction) }
     public var hasHourlyRate: Bool { hourlyRateCents > 0 }
+
+    /// What the client actually yielded per hour spent, including non-billable
+    /// work and travel. Zero when nothing was worked or no amount was set.
+    public var effectiveRateCents: Int {
+        guard net > 0, amountCents > 0 else { return 0 }
+        return Int((Double(amountCents) / (net / 3600)).rounded())
+    }
 }
 
 public struct DayTotal: Equatable, Sendable {
@@ -114,6 +123,12 @@ public struct Report: Sendable {
     /// The sum of the amounts per currency. Several currencies are kept apart,
     /// since they cannot be added up into one figure.
     public var amountsByCurrency: [CurrencyAmount]
+    /// Seconds explicitly marked not to invoice. Included in `total` (the
+    /// workweek) but excluded from amounts and invoices.
+    public var nonBillableSeconds: TimeInterval
+    /// Billable work seconds per client after the automatic break, the base for
+    /// the included-hours bundle.
+    public var billableWorkSecondsByProfile: [Int64: TimeInterval]
     public var openCount: Int
     public var runningCount: Int
 
@@ -205,6 +220,8 @@ public enum Reporting {
         // their own rate without touching the project breakdown.
         var perProfileKind: [Int64: [EntryKind: TimeInterval]] = [:]
         var perKind: [EntryKind: TimeInterval] = [:]
+        var perProfileNonBillable: [Int64: TimeInterval] = [:]
+        var nonBillableTotal: TimeInterval = 0
         // Tag labels keyed case-insensitively, so "Meeting" and "meeting" merge.
         var perTag: [String: TimeInterval] = [:]
         var tagLabels: [String: String] = [:]
@@ -215,6 +232,8 @@ public enum Reporting {
         var manualBreakDay: [ProfileDay: TimeInterval] = [:]
         var total: TimeInterval = 0
         for entry in entries {
+            // A pause is a timeline marker, not worked time.
+            guard entry.kind != .pause else { continue }
             let duration = entry.duration(now: now)
             let day = calendar.startOfDay(for: entry.startedAt)
             total += duration
@@ -263,6 +282,22 @@ public enum Reporting {
         }
         let breakTotal = breakPerProfileDay.values.reduce(0, +)
 
+        // Non-billable blocks lose the same proportional break as billable ones,
+        // so the effective rate uses the real net time spent.
+        for entry in entries where entry.kind != .pause && !entry.billable {
+            var seconds = entry.duration(now: now)
+            if entry.kind == .work {
+                let day = calendar.startOfDay(for: entry.startedAt)
+                let key = ProfileDay(profileId: entry.profileId, day: day)
+                let dayTotal = perProfileDay[key] ?? 0
+                let deducted = min(breakPerProfileDay[key] ?? 0, dayTotal)
+                let share = dayTotal > 0 ? max(0, dayTotal - deducted) / dayTotal : 1
+                seconds *= share
+            }
+            perProfileNonBillable[entry.profileId, default: 0] += seconds
+            nonBillableTotal += seconds
+        }
+
         // Work carries the automatic break; travel and commute are untouched.
         var byKind = perKind
         byKind[.work] = max(0, (perKind[.work] ?? 0) - breakTotal)
@@ -281,17 +316,45 @@ public enum Reporting {
             }
         }
 
+        // Amounts only count billable blocks, use the rate effective on each
+        // block's day, and charge the automatic break proportionally over that
+        // day's work so a partially non-billable day keeps the right total.
+        let rateChanges = try store.allRateChanges()
+        var billedSecondsByProfile: [Int64: [Int: TimeInterval]] = [:]
+        var billableWorkByProfile: [Int64: TimeInterval] = [:]
+        for entry in entries where entry.kind != .pause && entry.billable {
+            let profileId = entry.profileId
+            guard let profile = try loadProfile(profileId),
+                  profile.isBillable(kind: entry.kind) else { continue }
+            var seconds = entry.duration(now: now)
+            let rate: Int
+            if entry.kind == .work {
+                let day = calendar.startOfDay(for: entry.startedAt)
+                let key = ProfileDay(profileId: profileId, day: day)
+                let dayTotal = perProfileDay[key] ?? 0
+                let deducted = min(breakPerProfileDay[key] ?? 0, dayTotal)
+                let share = dayTotal > 0 ? max(0, dayTotal - deducted) / dayTotal : 1
+                seconds *= share
+                if entry.kind == .work { billableWorkByProfile[profileId, default: 0] += seconds }
+                rate = profile.effectiveRateCents(on: entry.startedAt, changes: rateChanges[profileId] ?? [])
+            } else {
+                rate = profile.rateCents(for: entry.kind)
+            }
+            guard rate > 0, seconds > 0 else { continue }
+            billedSecondsByProfile[profileId, default: [:]][rate, default: 0] += seconds
+        }
+
         var byProfile: [ProfileTotal] = []
         for (profileId, kinds) in perProfileKind {
             let profile = try loadProfile(profileId)
             let gross = kinds.values.reduce(0, +)
             let breakDeduction = breakPerProfile[profileId] ?? 0
-            let workNet = max(0, (kinds[.work] ?? 0) - breakDeduction)
             let rate = profile?.hourlyRateCents ?? 0
-            var amount = profile?.amountCents(for: workNet) ?? 0
+            var amount = 0
             if let profile {
-                amount += profile.amountCents(for: kinds[.travel] ?? 0, rateCents: profile.rateCents(for: .travel))
-                amount += profile.amountCents(for: kinds[.commute] ?? 0, rateCents: profile.rateCents(for: .commute))
+                for (bucketRate, seconds) in billedSecondsByProfile[profileId] ?? [:] {
+                    amount += profile.amountCents(for: seconds, rateCents: bucketRate)
+                }
             }
             byProfile.append(ProfileTotal(
                 label: profile?.name ?? "?",
@@ -299,7 +362,8 @@ public enum Reporting {
                 breakDeduction: breakDeduction,
                 hourlyRateCents: rate,
                 currency: profile?.currency ?? .eur,
-                amountCents: amount
+                amountCents: amount,
+                nonBillableSeconds: perProfileNonBillable[profileId] ?? 0
             ))
         }
         byProfile.sort { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
@@ -350,8 +414,10 @@ public enum Reporting {
             byTag: byTag,
             hasTags: hasTags,
             amountsByCurrency: amountsByCurrency,
-            openCount: entries.filter { $0.status == .open }.count,
-            runningCount: entries.filter { $0.status == .running }.count
+            nonBillableSeconds: nonBillableTotal,
+            billableWorkSecondsByProfile: billableWorkByProfile,
+            openCount: entries.filter { $0.status == .open && $0.kind != .pause }.count,
+            runningCount: entries.filter { $0.status == .running && $0.kind != .pause }.count
         )
     }
 

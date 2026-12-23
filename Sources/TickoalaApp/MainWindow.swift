@@ -32,7 +32,7 @@ struct MainWindow: View {
                     if model.profiles.isEmpty {
                         onboarding
                     } else {
-                        activeWork
+                        nowPanel
                         recentWork
                         customerList
                     }
@@ -43,7 +43,7 @@ struct MainWindow: View {
             Divider()
             footer
         }
-        .frame(minWidth: 560, minHeight: 500)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .tickoalaWindowBackground()
     }
 
@@ -129,37 +129,53 @@ struct MainWindow: View {
 
     // MARK: - Active work
 
-    @ViewBuilder
-    private var activeWork: some View {
-        let running = model.profiles.filter { $0.runningEntry != nil }
-        let paused = model.profiles.filter { $0.mode == .paused }
-        if running.isEmpty && paused.isEmpty {
-            FormSection {
-                HStack(spacing: 10) {
+    /// One fixed-height Now panel: starting, pausing or stopping swaps only its
+    /// contents, so the projects and customer list below never jump down.
+    private var nowPanel: some View {
+        let running = model.profiles.first { $0.runningEntry != nil }
+        let paused = model.profiles.first { $0.mode == .paused }
+        return Group {
+            if let running {
+                activeTimerCard(running)
+            } else if let paused {
+                pausedCard(paused)
+            } else {
+                idleCard
+            }
+        }
+        .frame(height: 158, alignment: .topLeading)
+    }
+
+    private var idleCard: some View {
+        FormSection {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
                     Image(systemName: "circle")
                         .foregroundStyle(.secondary)
                     Text("No timer active")
                         .font(.headline)
                     Spacer()
-                    Text("Start a recent project or pick a customer below.")
+                    Text("Today \(Formatting.duration(model.profiles.reduce(0) { $0 + $1.todayTotal }))")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
+                Text("0:00")
+                    .font(.system(size: 40, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Text("Start a recent project or pick a customer below.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
-        }
-        ForEach(running, id: \.profile.id) { item in
-            activeTimerCard(item)
-        }
-        ForEach(paused, id: \.profile.id) { item in
-            pausedCard(item)
         }
     }
 
     private func activeTimerCard(_ item: ProfileStatus) -> some View {
         FormSection {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text("\(item.profile.name) · \(item.project?.label ?? "no project")")
                             .font(.headline)
                         Text("Working since \(Formatting.clock(item.runningEntry?.startedAt ?? Date()))")
@@ -172,7 +188,7 @@ struct MainWindow: View {
                         .frame(width: 9, height: 9)
                 }
                 Text(Formatting.duration(item.elapsedCurrent))
-                    .font(.system(size: 46, weight: .semibold, design: .rounded))
+                    .font(.system(size: 40, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .contentTransition(.numericText())
                     .accessibilityLabel("Elapsed \(Formatting.duration(item.elapsedCurrent))")
@@ -349,7 +365,10 @@ struct MainWindow: View {
                     .labelsHidden()
                     .frame(maxWidth: 280)
                     Spacer()
-                    controls(item, anyOtherRunning: anyOtherRunning)
+                    HStack(spacing: 6) {
+                        controls(item, anyOtherRunning: anyOtherRunning)
+                    }
+                    .frame(width: 176, alignment: .trailing)
                 }
             }
 

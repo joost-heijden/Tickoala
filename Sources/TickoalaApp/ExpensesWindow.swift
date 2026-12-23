@@ -26,8 +26,7 @@ struct ExpensesWindow: View {
                 content(for: profileId)
             }
         }
-        // The header and table fit the work window when it is at its narrowest.
-        .frame(minWidth: 700, minHeight: 460)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .tickoalaWindowBackground()
         .onAppear(perform: loadKmRate)
         .onChange(of: profileId) { _ in loadKmRate() }
@@ -54,26 +53,15 @@ struct ExpensesWindow: View {
     }
 
     private var header: some View {
-        // On a narrow window the mileage field moves to its own line instead of
-        // squeezing its label and "/ km" apart.
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
-                customerPicker
-                mileageRate
-                    .frame(maxWidth: 240)
-                Spacer()
-                customersButton
-                addExpenseButton
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 12) {
-                    customerPicker
-                    Spacer()
-                    customersButton
-                    addExpenseButton
-                }
-                mileageRate
-            }
+        // One fixed line: the customer, the mileage rate and the two actions fit
+        // the narrowest workspace, so resizing never changes the header height.
+        HStack(spacing: 12) {
+            customerPicker
+            mileageRate
+                .frame(maxWidth: 240)
+            Spacer(minLength: 4)
+            customersButton
+            addExpenseButton
         }
         .padding(10)
     }
@@ -149,33 +137,42 @@ struct ExpensesWindow: View {
                         .padding(.top, 4)
                     Spacer()
                 }
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 GeometryReader { geo in
+                    let widths = ExpenseColumnWidths(available: geo.size.width)
                     Table(expenses) {
                         TableColumn("Date") { Text(Formatting.day($0.date)) }
-                            .width(min: 80, ideal: 90)
+                            .width(widths.date)
                         TableColumn("Description") { Text($0.description) }
-                            .width(min: 140, ideal: 240)
-                        TableColumn("Kind") { Text($0.kind.label) }.width(70)
+                            .width(widths.description)
+                        TableColumn("Kind") { Text($0.kind.label) }
+                            .width(widths.kind)
                         TableColumn("Qty") { expense in
                             Text(expense.kind == .mileage ? "\(Formatting.quantity(expense.quantity)) km" : "—")
-                        }.width(70)
+                        }
+                        .width(widths.qty)
                         TableColumn("Rate") { expense in
                             Text(expense.unitRateCents > 0
                                  ? Formatting.money(cents: expense.unitRateCents, currency: model.selectedCustomer?.currency ?? .eur)
                                  : "—")
-                        }.width(70)
+                        }
+                        .width(widths.rate)
                         TableColumn("Amount") { expense in
                             Text(Formatting.money(cents: expense.amountCents, currency: model.selectedCustomer?.currency ?? .eur))
-                        }.width(90)
+                                .monospacedDigit()
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                                .padding(.trailing, 4)
+                        }
+                        .width(widths.amount)
                         TableColumn("Invoice") { expense in
                             let state = model.expenseInvoiceState(expense)
                             Image(systemName: invoiceSymbol(state))
                                 .foregroundStyle(invoiceColor(state))
                                 .help(invoiceHelp(state))
                                 .accessibilityLabel(invoiceHelp(state))
-                        }.width(70)
+                        }
+                        .width(widths.invoice)
                         TableColumn("") { expense in
                             HStack(spacing: 6) {
                                 Button { editing = expense } label: { Image(systemName: "pencil") }
@@ -186,7 +183,7 @@ struct ExpensesWindow: View {
                                     .help("Delete")
                             }
                         }
-                        .width(60)
+                        .width(widths.actions)
                     }
                     .tableStyle(.inset(alternatesRowBackgrounds: false))
                     .scrollContentBackground(.hidden)
@@ -240,6 +237,38 @@ struct ExpensesWindow: View {
         }
         model.setCustomerKmRate(id: profileId, cents: cents)
         loadKmRate()
+    }
+}
+
+private struct ExpenseColumnWidths {
+    let date: CGFloat
+    let description: CGFloat
+    let kind: CGFloat
+    let qty: CGFloat
+    let rate: CGFloat
+    let amount: CGFloat
+    let invoice: CGFloat
+    let actions: CGFloat
+
+    init(available: CGFloat) {
+        let padding: CGFloat = 140
+        let base: [CGFloat] = [78, 136, 58, 60, 64, 82, 58, 52]
+        let ideals: [CGFloat] = [86, 320, 66, 68, 70, 92, 62, 56]
+        var widths = base
+        var extra = max(0, available - padding - base.reduce(0, +))
+        for index in [1, 5, 0, 4, 3, 2, 6, 7] where extra > 0 {
+            let grow = min(extra, ideals[index] - widths[index])
+            widths[index] += grow
+            extra -= grow
+        }
+        date = widths[0]
+        description = widths[1]
+        kind = widths[2]
+        qty = widths[3]
+        rate = widths[4]
+        amount = widths[5]
+        invoice = widths[6]
+        actions = widths[7]
     }
 }
 

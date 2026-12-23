@@ -34,7 +34,7 @@ struct VATWindow: View {
             Divider()
             content
         }
-        .frame(minWidth: 560, minHeight: 360)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .tickoalaWindowBackground()
         .onChange(of: period) { _ in
             filterRate = nil

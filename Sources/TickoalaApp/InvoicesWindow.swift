@@ -29,38 +29,17 @@ struct InvoicesWindow: View {
         VStack(spacing: 0) {
             header
             Divider()
-            ScrollView {
-                VStack(spacing: 10) {
-                    let candidates = model.invoiceCandidates()
-                    if mode == .history {
-                        historySection
-                    } else if candidates.isEmpty {
-                        VStack(spacing: 6) {
-                            Text("No hours to invoice for \(periodLabel).")
-                                .font(.headline)
-                            Text("Pick another period or switch to History to reopen an issued document.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.top, 40)
-                    } else {
-                        ForEach(candidates) { candidate in
-                            candidateRow(candidate)
-                            if selectedCandidateId == candidate.id {
-                                candidateBox(candidate)
-                            }
-                        }
-                    }
-                }
-                .padding()
-            }
+            toProcessOrHistory
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             Divider()
             footer
         }
+        // One stable layout: the candidate list keeps its width, the selected
+        // invoice fills the right side, and the header and footer never move.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .tickoalaWindowBackground()
         // The history row keeps its actions in one menu, so the whole pane fits
         // the work window when that is at its narrowest.
-        .frame(minWidth: 700, minHeight: 480)
-        .tickoalaWindowBackground()
         .onAppear(perform: loadFields)
         .onAppear {
             selectedCandidateId = model.invoiceCandidates().first?.id
@@ -158,6 +137,66 @@ struct InvoicesWindow: View {
         }
     }
 
+    private struct CandidateBox: Identifiable { var id: Int64 }
+
+    @ViewBuilder
+    private var toProcessOrHistory: some View {
+        if mode == .history {
+            ScrollView {
+                historySection
+                    .padding(12)
+            }
+        } else {
+            let candidates = model.invoiceCandidates()
+            if candidates.isEmpty {
+                VStack(spacing: 6) {
+                    Text("No hours to invoice for \(periodLabel).")
+                        .font(.headline)
+                    Text("Pick another period or switch to History to reopen an issued document.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    ScrollView {
+                        VStack(spacing: 8) {
+                            ForEach(candidates) { candidate in
+                                candidateRow(candidate)
+                            }
+                        }
+                        .padding(10)
+                    }
+                    .frame(width: 250)
+
+                    Divider()
+
+                    let selected = selectedCandidate(from: candidates)
+                    if let selected {
+                        ScrollView {
+                            candidateBox(selected)
+                                .padding(12)
+                        }
+                        .id(selected.id)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        Text("Choose a customer on the left.")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+            }
+        }
+    }
+
+    private func selectedCandidate(from candidates: [AppModel.InvoiceCandidate]) -> AppModel.InvoiceCandidate? {
+        if let selectedCandidateId,
+           let match = candidates.first(where: { $0.id == selectedCandidateId }) {
+            return match
+        }
+        return candidates.first
+    }
+
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
@@ -199,7 +238,8 @@ struct InvoicesWindow: View {
                     Text(periodCaption)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 Spacer()
                 if model.invoiceSettings().canSendEmail == false && mode == .toProcess {
@@ -215,15 +255,10 @@ struct InvoicesWindow: View {
                 .labelsHidden()
                 .fixedSize()
                 .help("How much time one invoice covers")
-                if let status {
-                    Text(status)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
             }
         }
         .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var footer: some View {
@@ -257,6 +292,14 @@ struct InvoicesWindow: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if let status {
+                Text(status)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(status)
+            }
         }
         .padding(10)
     }
@@ -277,7 +320,9 @@ struct InvoicesWindow: View {
             }
             .padding(.top, 40)
         } else {
-            DisclosureGroup(isExpanded: $showHistory) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Invoice history (\(invoices.count))")
+                    .font(.headline)
                 VStack(spacing: 0) {
                     ForEach(invoices) { invoice in
                         HStack(spacing: 8) {
@@ -362,16 +407,12 @@ struct InvoicesWindow: View {
                         Divider()
                     }
                 }
-                .padding(.top, 4)
-            } label: {
-                Text("Invoice history (\(invoices.count))").font(.headline)
             }
-            .padding(.top, 8)
         }
     }
 
-    /// A scanable row: customer, status, total and the next action. Only the
-    /// selected row opens the specification and sending controls below it.
+    /// A scanable list row: customer, status, total and the next action. It
+    /// opens the details in the fixed right-hand pane without reflowing the list.
     private func candidateRow(_ candidate: AppModel.InvoiceCandidate) -> some View {
         let missing = missingFields(candidate)
         let selected = selectedCandidateId == candidate.id
@@ -390,45 +431,43 @@ struct InvoicesWindow: View {
             statusText = "Draft"
             statusSymbol = "doc.text"
         }
+        let warn = candidate.overlapNumber != nil || !missing.isEmpty
         return Button {
             selectedCandidateId = candidate.id
             compareDraft = false
         } label: {
-            HStack(spacing: 10) {
-                Image(systemName: selected ? "chevron.down" : "chevron.right")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 12)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 8) {
-                        Text(candidate.profile.name).font(.headline)
-                        if let number = candidate.number {
-                            Text("Invoice \(number)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    HStack(spacing: 6) {
-                        Image(systemName: statusSymbol)
-                            .foregroundStyle(candidate.overlapNumber != nil || !missing.isEmpty ? Color.orange : (candidate.isIssued ? Color.green : Color.secondary))
-                        Text(statusText)
-                            .foregroundStyle(.secondary)
-                        if candidate.isIssued && candidate.postIssueDeltaCents != 0 {
-                            Text("· Added after issue \(Formatting.money(cents: candidate.postIssueDeltaCents, currency: candidate.profile.currency)) incl. VAT")
-                                .foregroundStyle(.primary)
-                        }
-                    }
-                    .font(.caption)
-                }
-                Spacer(minLength: 8)
-                Text(candidate.totalCents != 0
-                     ? Formatting.money(cents: candidate.totalCents, currency: candidate.profile.currency)
-                     : "—")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(candidate.profile.name)
                     .font(.headline)
-                    .monospacedDigit()
-                    .frame(minWidth: 90, alignment: .trailing)
+                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    Image(systemName: statusSymbol)
+                        .foregroundStyle(warn ? Color.orange : (candidate.isIssued ? Color.green : Color.secondary))
+                    Text(statusText)
+                        .lineLimit(1)
+                    if let number = candidate.number {
+                        Text("· \(number)")
+                            .lineLimit(1)
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Text(candidate.totalCents != 0
+                         ? Formatting.money(cents: candidate.totalCents, currency: candidate.profile.currency)
+                         : "—")
+                        .font(.headline)
+                        .monospacedDigit()
+                }
+                if candidate.isIssued && candidate.postIssueDeltaCents != 0 {
+                    Text("Added after issue \(Formatting.money(cents: candidate.postIssueDeltaCents, currency: candidate.profile.currency))")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                }
             }
-            .padding(10)
+            .padding(9)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.gray.opacity(selected ? 0.14 : 0.07), in: RoundedRectangle(cornerRadius: 9))
             .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(.primary.opacity(selected ? 0.18 : 0.06)))
@@ -499,12 +538,14 @@ struct InvoicesWindow: View {
                 }
 
                 if let overlap = candidate.overlapNumber {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("This period overlaps invoice \(overlap) (\(candidate.overlapRange ?? "")). Choose a period that does not repeat those days, or open the existing document.")
-                            .foregroundStyle(.primary)
-                        Spacer()
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text("This period overlaps invoice \(overlap) (\(candidate.overlapRange ?? "")). Choose a period that does not repeat those days, or open the existing document.")
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         Button("Open invoice \(overlap)") {
                             if let item = model.issuedInvoices().first(where: { $0.number == overlap }) {
                                 detailTarget = item
@@ -517,25 +558,30 @@ struct InvoicesWindow: View {
 
                 let missing = missingFields(candidate)
                 if !missing.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text("Not ready to invoice: fill in \(missing.joined(separator: ", ")).")
-                            .font(.callout)
-                            .foregroundStyle(.primary)
-                        if missing.contains(where: { $0.hasPrefix("your ") }) {
-                            Button("Open invoice settings") {
-                                model.showSettings(tab: "Invoices")
-                            }
-                            .controlSize(.small)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text("Not ready to invoice: fill in \(missing.joined(separator: ", ")).")
+                                .font(.callout)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        if missing.contains(where: { !$0.hasPrefix("your ") }) {
-                            Button("Fill in customer details") {
-                                let field = missing.contains("the customer address") ? "billingAddress" : "name"
-                                model.showCustomers(focusField: field, profileId: candidate.profile.id)
+                        HStack(spacing: 8) {
+                            if missing.contains(where: { $0.hasPrefix("your ") }) {
+                                Button("Open invoice settings") {
+                                    model.showSettings(tab: "Invoices")
+                                }
+                                .controlSize(.small)
                             }
-                            .controlSize(.small)
-                            .help("Opens this customer's address and billing fields")
+                            if missing.contains(where: { !$0.hasPrefix("your ") }) {
+                                Button("Fill in customer details") {
+                                    let field = missing.contains("the customer address") ? "billingAddress" : "name"
+                                    model.showCustomers(focusField: field, profileId: candidate.profile.id)
+                                }
+                                .controlSize(.small)
+                                .help("Opens this customer's address and billing fields")
+                            }
                         }
                     }
                 }

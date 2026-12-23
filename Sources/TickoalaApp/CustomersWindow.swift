@@ -14,20 +14,47 @@ struct CustomersWindow: View {
     @State private var selection: Int64?
 
     var body: some View {
-        NavigationSplitView {
-            customerList
-                .navigationSplitViewColumnWidth(min: 200, ideal: 210)
-        } detail: {
-            if let customer = selectedVisibleCustomer {
-                CustomerForm(model: model, profile: customer)
-                    .id(customer.id)
-            } else {
-                emptyState
+        // A plain two-column layout, not a nested NavigationSplitView: the list
+        // keeps its width while the form fills the rest, so clicking a customer
+        // or resizing the window never shifts the list.
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                Picker("", selection: $showArchived) {
+                    Text("Active").tag(false)
+                    Text("Archived").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .padding(8)
+                Divider()
+                customerList
+                Divider()
+                HStack {
+                    Button {
+                        showingAdd = true
+                    } label: {
+                        Label("Add customer", systemImage: "plus")
+                    }
+                    Spacer()
+                }
+                .padding(8)
             }
+            .frame(width: 250)
+            .background(Color(nsColor: .tickoalaWindow))
+
+            Divider()
+
+            Group {
+                if let customer = selectedVisibleCustomer {
+                    CustomerForm(model: model, profile: customer)
+                        .id(customer.id)
+                } else {
+                    emptyState
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        // The list and one form side by side; the form scrolls on its own, so the
-        // window can stay narrow.
-        .frame(minWidth: 700, minHeight: 460)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .tickoalaWindowBackground()
         .sheet(isPresented: $showingAdd) {
             AddCustomerSheet(model: model) { showingAdd = false }
@@ -103,30 +130,9 @@ struct CustomersWindow: View {
                 .tag(Int64?.some(profile.id))
             }
         }
+        .listStyle(.inset)
         .scrollContentBackground(.hidden)
         .background(Color(nsColor: .tickoalaWindow))
-        .safeAreaInset(edge: .top) {
-            Picker("", selection: $showArchived) {
-                Text("Active").tag(false)
-                Text("Archived").tag(true)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(8)
-            .background(.bar)
-        }
-        .safeAreaInset(edge: .bottom) {
-            HStack {
-                Button {
-                    showingAdd = true
-                } label: {
-                    Label("Add customer", systemImage: "plus")
-                }
-                Spacer()
-            }
-            .padding(8)
-            .background(.bar)
-        }
     }
 
     /// Active customers in the timer; archived ones stay findable here so they

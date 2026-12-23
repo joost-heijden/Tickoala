@@ -378,7 +378,17 @@ public final class Tracker {
             var otherState = try store.state(profileId: other.profileId)
             otherState.pendingStopAt = nil
             otherState.pendingStopEntryId = nil
+            otherState.paused = false
             try store.save(otherState)
+        }
+        // A paused client also gives way when another client starts; otherwise
+        // the sidebar would keep showing a second, paused timer.
+        for profile in try store.profiles(includeInactive: true) where profile.id != profileId {
+            var otherState = try store.state(profileId: profile.id)
+            if otherState.paused {
+                otherState.paused = false
+                try store.save(otherState)
+            }
         }
         state.paused = false
         state.pendingStopAt = nil

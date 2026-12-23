@@ -49,46 +49,52 @@ struct OverviewWindow: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 0) {
-                toolbar
-                Divider()
-                if model.overviewEntries.isEmpty {
-                    emptyState
-                } else {
-                    switch viewMode {
-                    case .table: table
-                    case .timeline: TimelinePane(model: model, selection: $selection)
-                    case .chart:
-                        ChartPane(model: model) { day in
-                            let previous = (anchor: model.anchor, period: model.period, view: viewMode)
-                            backTo = previous
-                            viewMode = .table
-                            model.period = .day
-                            model.anchor = day
+        VStack(alignment: .leading, spacing: 0) {
+            toolbar
+            Divider()
+            // The correction panel overlays the list instead of taking width from
+            // it: selecting a row never reflows the toolbar, table or footer.
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if model.overviewEntries.isEmpty {
+                        emptyState
+                    } else {
+                        switch viewMode {
+                        case .table: table
+                        case .timeline: TimelinePane(model: model, selection: $selection)
+                        case .chart:
+                            ChartPane(model: model) { day in
+                                let previous = (anchor: model.anchor, period: model.period, view: viewMode)
+                                backTo = previous
+                                viewMode = .table
+                                model.period = .day
+                                model.anchor = day
+                            }
+                        case .heatmap: HeatmapPane(model: model)
                         }
-                    case .heatmap: HeatmapPane(model: model)
                     }
                 }
-                Divider()
-                footer
-            }
-            .frame(minWidth: 0, maxWidth: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
-            if let selection, let row = model.overviewEntries.first(where: { $0.id == selection }) {
-                Divider()
-                EntryEditor(
-                    model: model,
-                    row: row,
-                    onClose: { self.selection = nil }
-                )
-                    .id(row.id)
-                    .frame(width: 280)
+                if let selection, let row = model.overviewEntries.first(where: { $0.id == selection }) {
+                    EntryEditor(
+                        model: model,
+                        row: row,
+                        onClose: { self.selection = nil }
+                    )
+                        .id(row.id)
+                        .frame(width: 340)
+                        .frame(maxHeight: .infinity)
+                        .background(Color(nsColor: .tickoalaWindow))
+                        .overlay(alignment: .leading) { Divider() }
+                        .shadow(color: .black.opacity(0.18), radius: 12, x: -3)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .clipped()
+            Divider()
+            footer
         }
-        // The correction pane only takes space when a block is selected, so the
-        // table, chart and heatmap get the full width the rest of the time.
-        .frame(minHeight: 460)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .tickoalaWindowBackground()
         // A disappeared block (different period, deleted) must not stay selected;

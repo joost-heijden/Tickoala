@@ -398,6 +398,17 @@ func timerSwitchChecks() {
             expectEqual(started.startedAt, at("2026-12-23 10:15"))
         }
 
+        test("starting another client clears the previous client's paused state") {
+            let fixture = try Fixture()
+            try fixture.project(fixture.profileA)
+            try fixture.project(fixture.profileB, number: "2501", name: "Research")
+            _ = try fixture.tracker.start(profileId: fixture.profileA.id, now: at("2026-12-23 09:00"))
+            _ = try fixture.tracker.pause(profileId: fixture.profileA.id, now: at("2026-12-23 09:30"))
+            expect(try fixture.store.state(profileId: fixture.profileA.id).paused, "A is paused")
+            _ = try fixture.tracker.start(profileId: fixture.profileB.id, now: at("2026-12-23 10:00"))
+            expect(!(try fixture.store.state(profileId: fixture.profileA.id).paused), "A is no longer paused")
+        }
+
         test("an automatic arrival on another project closes the previous running block") {
             let fixture = try Fixture()
             try fixture.project(fixture.profileA)

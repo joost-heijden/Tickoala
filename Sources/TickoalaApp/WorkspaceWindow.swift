@@ -58,11 +58,12 @@ struct WorkspaceWindow: View {
                 .frame(width: 200)
             Divider()
             content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .clipped()
         }
-        // The widest pane is the block table; at 1100 the sidebar and the whole
-        // table fit side by side without squeezing any column.
-        .frame(minWidth: 1100, minHeight: 560)
+        // One stable frame for every pane: the sidebar stays put and the active
+        // destination fills the rest, from a small laptop up to a wide display.
+        .frame(minWidth: 980, minHeight: 560)
         .tickoalaWindowBackground()
         .onAppear(perform: applyRequestedTab)
         .onChange(of: model.requestedWorkspaceTab) { _ in applyRequestedTab() }
@@ -179,6 +180,7 @@ struct WorkspaceWindow: View {
             }
         }
         .padding(10)
+        .frame(height: 88, alignment: .topLeading)
     }
 
     @ViewBuilder
@@ -270,6 +272,7 @@ private struct InvoicingPane: View {
                 )
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear(perform: applyRequestedSection)
         .onChange(of: model.requestedInvoicingSection) { _ in applyRequestedSection() }
     }

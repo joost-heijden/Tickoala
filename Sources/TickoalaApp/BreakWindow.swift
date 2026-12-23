@@ -27,7 +27,7 @@ struct BreakWindow: View {
                 .padding()
             }
         }
-        .frame(minWidth: 520, minHeight: 380)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .tickoalaWindowBackground()
     }
 }

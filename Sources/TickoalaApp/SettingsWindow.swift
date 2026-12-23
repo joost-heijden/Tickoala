@@ -30,7 +30,7 @@ struct SettingsWindow: View {
         // macOS draws the tab strip flush against the title bar; a little top
         // margin keeps it clear of the window title.
         .padding(.top, 8)
-        .frame(minWidth: 620, minHeight: 520)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .tickoalaWindowBackground()
         .onAppear(perform: applyRequestedTab)
         .onChange(of: model.requestedSettingsTab) { _ in applyRequestedTab() }

@@ -9,10 +9,24 @@ struct VATWindow: View {
     /// When embedded in the workspace, a document row can open the document in
     /// the invoices pane. The separate window leaves this `nil`.
     var onOpenInvoice: ((String) -> Void)? = nil
-    @State private var period = VATPeriod.containing(Date())
     @State private var showDocuments = true
-    @State private var filterRate: Int?
-    @State private var filterCurrency: Currency?
+
+    // Kept on the model, so opening an invoice and closing it returns to the
+    // same quarter, rate, currency and documents.
+    private var period: VATPeriod {
+        get { model.vatPeriod }
+        nonmutating set { model.vatPeriod = newValue }
+    }
+
+    private var filterRate: Int? {
+        get { model.vatFilterRate }
+        nonmutating set { model.vatFilterRate = newValue }
+    }
+
+    private var filterCurrency: Currency? {
+        get { model.vatFilterCurrency }
+        nonmutating set { model.vatFilterCurrency = newValue }
+    }
 
     var body: some View {
         VStack(spacing: 0) {

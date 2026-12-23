@@ -589,3 +589,78 @@ func invoiceChecks() {
         }
     }
 }
+func invoicePeriodChecks() {
+    suite("Invoice periods and frozen hours") {
+        test("periods with the same start day are compared on both ends") {
+            let fixture = try Fixture()
+            try fixture.store.updateProfile(id: fixture.profileA.id, hourlyRateCents: 10000)
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: nil,
+                startedAt: at("2026-12-08 09:00"), endedAt: at("2026-12-08 17:00"),
+                status: .completed, source: .manual, note: nil
+            )
+            let week = DateRange(start: at("2026-12-07"), end: at("2026-12-14"))
+            let twoWeeks = DateRange(start: at("2026-12-07"), end: at("2026-12-21"))
+            let invoice = try Invoicing.invoice(store: fixture.store, profileId: fixture.profileA.id, period: week)
+            expectEqual(
+                try fixture.store.issuedInvoiceNumber(
+                    profileId: fixture.profileA.id, periodStart: week.start, periodEnd: week.end
+                ),
+                invoice.number
+            )
+            expectEqual(
+                try fixture.store.issuedInvoiceNumber(
+                    profileId: fixture.profileA.id, periodStart: twoWeeks.start, periodEnd: twoWeeks.end
+                ),
+                nil,
+                "a different end date is not the same invoice"
+            )
+            expectThrows {
+                _ = try Invoicing.invoice(store: fixture.store, profileId: fixture.profileA.id, period: twoWeeks)
+            }
+            expectEqual(try fixture.store.issuedInvoices().count, 1, "no second document is written")
+        }
+
+        test("a partly overlapping period is refused before export") {
+            let fixture = try Fixture()
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: nil,
+                startedAt: at("2026-12-08 09:00"), endedAt: at("2026-12-08 12:00"),
+                status: .completed, source: .manual, note: nil
+            )
+            let first = DateRange(start: at("2026-12-07"), end: at("2026-12-14"))
+            let overlapping = DateRange(start: at("2026-12-10"), end: at("2026-12-17"))
+            _ = try Invoicing.invoice(store: fixture.store, profileId: fixture.profileA.id, period: first)
+            expectThrows {
+                _ = try Invoicing.invoice(store: fixture.store, profileId: fixture.profileA.id, period: overlapping)
+            }
+            let next = DateRange(start: at("2026-12-14"), end: at("2026-12-21"))
+            _ = try Invoicing.invoice(store: fixture.store, profileId: fixture.profileA.id, period: next)
+            expectEqual(try fixture.store.issuedInvoices().count, 2, "adjacent periods do not overlap")
+        }
+
+        test("the frozen hour sheet exports the same CSV after an hour correction") {
+            let fixture = try Fixture()
+            try fixture.store.updateProfile(id: fixture.profileA.id, hourlyRateCents: 10000)
+            let project = try fixture.project(fixture.profileA)
+            _ = try fixture.store.createEntry(
+                profileId: fixture.profileA.id, projectId: project.id,
+                startedAt: at("2026-08-10 09:00"), endedAt: at("2026-08-10 17:00"),
+                status: .completed, source: .manual, note: "First"
+            )
+            let period = DateRange(start: at("2026-08-01"), end: at("2026-09-01"))
+            let invoice = try Invoicing.invoice(store: fixture.store, profileId: fixture.profileA.id, period: period)
+            let hours = try expectNotNil(try Invoicing.storedHours(store: fixture.store, number: invoice.number))
+            let original = CSVExport.export(hours: hours, profile: fixture.profileA)
+            expect(original.contains("Migration"), "the project name is in the original CSV")
+            expect(original.contains("8.00"), "the frozen duration is in the original CSV")
+            // Correct the hours afterwards; the frozen CSV must not move.
+            let entry = try expectNotNil(try fixture.store.entries(from: at("2026-08-10 00:00"), to: at("2026-08-11 00:00")).first)
+            try fixture.store.updateEntry(id: entry.id, endedAt: .some(at("2026-08-10 12:00")))
+            let again = CSVExport.export(hours: try expectNotNil(try Invoicing.storedHours(store: fixture.store, number: invoice.number)), profile: fixture.profileA)
+            expectEqual(again, original, "the stored sheet stays identical")
+            let current = try CSVExport.export(store: fixture.store, from: period.start, to: period.end, profileId: fixture.profileA.id)
+            expect(current != original, "the current hours differ after the correction")
+        }
+    }
+}

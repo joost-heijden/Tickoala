@@ -2,9 +2,9 @@ import AppKit
 import SwiftUI
 import TickoalaCore
 
-/// The contents of the menu bar menu: status, project switching and quick control.
-/// Everything that is configured once lives in the Settings window; this stays
-/// about the daily work.
+/// The menu bar menu: the fastest way to start, pause, stop and switch. It stays
+/// compact no matter how many customers exist; everything configured once lives
+/// in the one work window under Settings.
 struct MenuContent: View {
     @ObservedObject var model: AppModel
     @Environment(\.openWindow) private var openWindow
@@ -24,92 +24,17 @@ struct MenuContent: View {
 
         if model.profiles.isEmpty {
             Text("No customer configured yet")
-            Button("Add customer…") { openNewCustomer() }
+            Button("Add customer…") {
+                model.wantsNewCustomerForm = true
+                open("customers")
+            }
         }
 
         idlePrompt
         networkPrompts
+        runningSection
         quickStartSection
-
-        if !model.profiles.isEmpty {
-            // Choose the customer right away: the menu opens the Customers window
-            // with that customer selected, so you don't have to search first.
-            Menu("Customer: \(model.selectedCustomer?.name ?? "none")") {
-                ForEach(model.profiles, id: \.profile.id) { item in
-                    Button(item.profile.id == model.selectedCustomerId
-                           ? "✓ \(item.profile.name)"
-                           : "   \(item.profile.name)") {
-                        model.selectedCustomerId = item.profile.id
-                        NSApp.activateForUI()
-                        openWindow(id: "customers")
-                    }
-                }
-                Divider()
-                Button("Manage customers") { openCustomers() }
-            }
-        }
-
-        ForEach(model.profiles, id: \.profile.id) { item in
-            Section(item.profile.name) {
-                Text(item.statusHeadline)
-                Text("Today \(Formatting.duration(item.todayTotal))  ·  Week \(Formatting.duration(item.weekTotal))")
-                if model.showEarningsInMenu {
-                    Text("Month \(Formatting.money(cents: item.monthAmountCents, currency: item.profile.currency))")
-                        .monospacedDigit()
-                }
-                if item.todayBreak > 0 {
-                    Text("Net, break today -\(Formatting.duration(item.todayBreak))")
-                }
-
-                if let attention = item.attention {
-                    Text("⚠︎ \(attention)")
-                    Button("Clear notice") { model.clearAttention(profileId: item.profile.id) }
-                }
-
-                Menu("Project: \(item.project?.label ?? "none")") {
-                    let projects = model.projects(for: item.profile.id)
-                    if projects.isEmpty {
-                        Text("No active projects")
-                    }
-                    ForEach(projects) { project in
-                        Button(project.id == item.project?.id ? "✓ \(project.label)" : "   \(project.label)") {
-                            model.selectProject(profileId: item.profile.id, projectId: project.id)
-                        }
-                    }
-                    Divider()
-                    Button("Manage projects") {
-                        model.projectsWindowProfileId = item.profile.id
-                        NSApp.activateForUI()
-                        openWindow(id: "projects")
-                    }
-                    Button("Manage customer") {
-                        model.selectedCustomerId = item.profile.id
-                        openCustomers()
-                    }
-                }
-
-                if model.showBudgetWarnings {
-                    ForEach(model.budgetedProjects(for: item.profile.id)) { project in
-                        if let budget = model.budget(for: project.id) {
-                            Text(budgetLine(project: project, budget: budget))
-                        }
-                    }
-                }
-
-                if item.runningEntry != nil {
-                    Button("Pause") { model.pause(profileId: item.profile.id) }
-                    Button("Stop") { model.stop(profileId: item.profile.id) }
-                } else if item.mode == .paused {
-                    Button("Resume") { model.resume(profileId: item.profile.id) }
-                } else {
-                    Button("Start") { model.start(profileId: item.profile.id) }
-                        .disabled(item.project == nil)
-                }
-            }
-        }
-
-        goalsSection
-        outstandingSection
+        warningsSection
 
         Divider()
 
@@ -118,46 +43,19 @@ struct MenuContent: View {
             openWindow(id: "main")
         }
 
-        Button("Overview and corrections") {
-            NSApp.activateForUI()
-            openWindow(id: "overview")
+        Button("Hours") {
+            open("hours")
         }
         .keyboardShortcut("o")
 
-        Button("Invoices") {
-            NSApp.activateForUI()
-            model.showCurrentInvoicePeriod()
-            openWindow(id: "invoices")
+        Button("Invoicing") {
+            open("invoicing", section: "documents")
         }
         .keyboardShortcut("i")
 
-        Button("Expenses") {
-            NSApp.activateForUI()
-            openWindow(id: "expenses")
-        }
-
-        Button("VAT return") {
-            NSApp.activateForUI()
-            openWindow(id: "vat")
-        }
-
-        Divider()
-
-        Menu("Data") {
-            Button("Import time entries…") { model.importEntriesPanel() }
-            Divider()
-            Button("Back up everything…") { model.backupToFilePanel() }
-            Button("Restore from a backup…") { model.restoreFromFilePanel() }
-        }
-
-        Button("Welcome screen…") {
-            NSApp.activateForUI()
-            openWindow(id: "welcome")
-        }
-
         Button("Settings…") {
-            NSApp.activateForUI()
-            openWindow(id: "settings")
+            model.showSettings()
+            open("settings")
         }
         .keyboardShortcut(",", modifiers: .command)
 
@@ -180,43 +78,148 @@ struct MenuContent: View {
             .keyboardShortcut("q")
     }
 
-    /// Quick start: pinned favourites and recent client+project pairs, one click
-    /// each, so the timer starts without opening a window.
+    private func open(_ tab: String, section: String? = nil) {
+        NSApp.activateForUI()
+        model.openWorkspace(tab: tab, section: section)
+        openWindow(id: "main")
+    }
+
+    // MARK: - Running work
+
     @ViewBuilder
-    private var quickStartSection: some View {
-        let favorites = model.favoriteStarts
-        let recents = model.recentStarts
-        if !favorites.isEmpty || !recents.isEmpty {
-            Menu("Start") {
-                if !favorites.isEmpty {
-                    Section("Favorites") {
-                        ForEach(favorites) { start in
-                            quickStartButton(start)
-                        }
-                    }
+    private var runningSection: some View {
+        let running = model.profiles.filter { $0.runningEntry != nil }
+        let paused = model.profiles.filter { $0.mode == .paused }
+        ForEach(running, id: \.profile.id) { item in
+            Section(item.profile.name) {
+                Text(item.statusHeadline)
+                if model.showEarningsInMenu {
+                    Text("Month \(Formatting.money(cents: item.monthAmountCents, currency: item.profile.currency))")
+                        .monospacedDigit()
                 }
-                if !recents.isEmpty {
-                    Section("Recent") {
-                        ForEach(recents) { start in
-                            quickStartButton(start)
-                        }
-                    }
+                if item.todayBreak > 0 {
+                    Text("Net, break today -\(Formatting.duration(item.todayBreak))")
                 }
-                Divider()
-                Text("Pin a pair from a customer's menu below")
+                Button("Pause") { model.pause(profileId: item.profile.id) }
+                Button("Stop") { model.stop(profileId: item.profile.id) }
+            }
+        }
+        ForEach(paused, id: \.profile.id) { item in
+            Section(item.profile.name) {
+                Text("Paused")
+                Text("Today \(Formatting.duration(item.todayTotal))")
+                Button("Resume") { model.resume(profileId: item.profile.id) }
+                Button("End workday") { model.stop(profileId: item.profile.id) }
             }
         }
     }
 
-    /// One quick-start row: starts on click, with a context menu to pin or unpin.
+    // MARK: - Quick start
+
+    /// At most three recent or pinned combinations stay one click away; the rest
+    /// lives behind "Other customer or project…" so the menu never scrolls away
+    /// from Stop and Open Tickoala.
+    @ViewBuilder
+    private var quickStartSection: some View {
+        let favorites = model.favoriteStarts
+        let recents = model.recentStarts.filter { recent in
+            !favorites.contains(where: { $0.id == recent.id })
+        }
+        let recent = Array((favorites + recents).prefix(3))
+        if !recent.isEmpty || !model.activeProfiles.isEmpty {
+            Section("Start") {
+                ForEach(recent) { start in
+                    quickStartButton(start)
+                }
+                if !model.activeProfiles.isEmpty {
+                    Menu("Other customer or project…") {
+                        ForEach(model.profiles, id: \.profile.id) { item in
+                            let projects = model.projects(for: item.profile.id)
+                            if projects.isEmpty {
+                                Text("\(item.profile.name) — no active projects")
+                            } else {
+                                Menu(item.profile.name) {
+                                    ForEach(projects) { project in
+                                        Button(project.id == item.project?.id
+                                               ? "✓ \(project.label)"
+                                               : project.label) {
+                                            model.startQuick(profileId: item.profile.id, projectId: project.id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// One quick-start row: start or switch on click, with a context menu to pin.
     @ViewBuilder
     private func quickStartButton(_ start: AppModel.QuickStart) -> some View {
-        Button(start.label) {
+        let otherRunning = model.profiles.contains {
+            $0.runningEntry != nil && $0.profile.id != start.profileId
+        }
+        Button(otherRunning ? "Switch to \(start.label)" : "Start \(start.label)") {
             model.startQuick(profileId: start.profileId, projectId: start.projectId)
         }
         .contextMenu {
             Button(start.isFavorite ? "Unpin" : "Pin as favorite") {
                 model.toggleFavoriteStart(profileId: start.profileId, projectId: start.projectId)
+            }
+        }
+    }
+
+    // MARK: - Warnings
+
+    @ViewBuilder
+    private var warningsSection: some View {
+        let attention = model.profiles.filter { $0.attention != nil }
+        if !attention.isEmpty {
+            Section("Needs attention") {
+                ForEach(attention, id: \.profile.id) { item in
+                    if let notice = item.attention {
+                        Text("\(item.profile.name): \(notice)")
+                        Button("Open Today") {
+                            model.selectedCustomerId = item.profile.id
+                            open("today")
+                        }
+                        Button("Clear notice") { model.clearAttention(profileId: item.profile.id) }
+                    }
+                }
+            }
+        }
+
+        if model.showBudgetWarnings {
+            let warned = model.profiles.flatMap { item in
+                model.budgetedProjects(for: item.profile.id).compactMap { project -> String? in
+                    guard let budget = model.budget(for: project.id), budget.level != .ok && budget.level != .none else { return nil }
+                    return budgetLine(project: project, budget: budget)
+                }
+            }
+            if !warned.isEmpty {
+                Section("Budgets") {
+                    ForEach(warned, id: \.self) { line in
+                        Text(line)
+                    }
+                }
+            }
+        }
+
+        let totals = model.outstandingTotals
+        if !totals.isEmpty {
+            let overdue = model.overdueInvoices.count
+            Section("Invoices") {
+                ForEach(totals.indices, id: \.self) { index in
+                    Text("Outstanding \(Formatting.money(cents: totals[index].cents, currency: totals[index].currency))")
+                }
+                if overdue > 0 {
+                    Text("\(overdue) overdue")
+                }
+                Button("Open invoices") {
+                    open("invoicing", section: "documents")
+                }
             }
         }
     }
@@ -237,46 +240,7 @@ struct MenuContent: View {
         }
     }
 
-    /// Progress towards the day and week goals, summed over every client.
-    @ViewBuilder
-    private var goalsSection: some View {
-        let today = model.todayGoal
-        let week = model.weekGoal
-        if today != nil || week != nil {
-            Section("Goals") {
-                if let today {
-                    Text("Today \(today.summary)")
-                }
-                if let week {
-                    Text("Week \(week.summary)")
-                }
-            }
-        }
-    }
-
-    /// Open invoices, so an unpaid or overdue one is not missed.
-    @ViewBuilder
-    private var outstandingSection: some View {
-        let totals = model.outstandingTotals
-        if !totals.isEmpty {
-            let overdue = model.overdueInvoices.count
-            Section("Invoices") {
-                ForEach(totals.indices, id: \.self) { index in
-                    Text("Outstanding \(Formatting.money(cents: totals[index].cents, currency: totals[index].currency))")
-                }
-                if overdue > 0 {
-                    Text("⚠︎ \(overdue) overdue")
-                }
-                Button("Open invoices") {
-                    NSApp.activateForUI()
-                    openWindow(id: "invoices")
-                }
-            }
-        }
-    }
-
-    /// A question the user has to answer right now, so it stays in the menu even
-    /// though the rest of the network handling lives in Settings.
+    /// A question the user has to answer right now, so it stays in the menu.
     @ViewBuilder
     private var networkPrompts: some View {
         if let selection = model.pendingWifiProjectSelection {
@@ -313,40 +277,11 @@ struct MenuContent: View {
         }
     }
 
-    private func openCustomers() {
-        NSApp.activateForUI()
-        openWindow(id: "customers")
-    }
-
-    /// Opens the Customers window with the new-customer form already showing.
-    private func openNewCustomer() {
-        model.wantsNewCustomerForm = true
-        openCustomers()
-    }
-
-    /// A burn-down line for the menu: a warning sign once the budget is near or
-    /// passed, otherwise just how much is left.
+    /// A burn-down line for the menu: how much is left, or how far over.
     private func budgetLine(project: Project, budget: ProjectBudget) -> String {
         if budget.isOver {
-            return "⚠︎ \(project.label): over budget by \(Formatting.duration(budget.overSeconds))"
+            return "\(project.label): over budget by \(Formatting.duration(budget.overSeconds))"
         }
-        if budget.level == .nearLimit {
-            return "⚠︎ \(project.label): \(Formatting.duration(budget.remainingSeconds)) of \(Formatting.duration(budget.budgetSeconds)) left"
-        }
-        return "Budget \(project.label): \(Formatting.duration(budget.remainingSeconds)) left"
-    }
-}
-
-extension ProfileStatus {
-    /// "Working 3:42 (no signal since 12:00)" or a short status word; shared by the
-    /// menu and the hub window.
-    var statusHeadline: String {
-        switch mode {
-        case .working:
-            let pending = pendingStopAt.map { " (no signal since \(Formatting.clock($0)))" } ?? ""
-            return "\(mode.label) \(Formatting.duration(elapsedCurrent))\(pending)"
-        case .paused, .stopped, .attention:
-            return mode.label
-        }
+        return "\(project.label): \(Formatting.duration(budget.remainingSeconds)) of \(Formatting.duration(budget.budgetSeconds)) left"
     }
 }

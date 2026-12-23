@@ -423,7 +423,9 @@ public enum Invoicing {
         // An already issued document wins over every current setting: a rate,
         // address or hour change must not make the old invoice unreadable or
         // different. Only the PO may still be filled in before sending.
-        if let number = try store.issuedInvoiceNumber(profileId: profileId, periodStart: period.start),
+        if let number = try store.issuedInvoiceNumber(
+            profileId: profileId, periodStart: period.start, periodEnd: period.end
+        ),
            let stored = try store.issuedDocument(number: number) {
             if let poNumber, poNumber != stored.invoice.poNumber {
                 return try store.updateInvoicePO(number: number, poNumber: poNumber)?.invoice
@@ -431,6 +433,7 @@ public enum Invoicing {
             }
             return stored.invoice
         }
+        try store.ensureNoOverlappingInvoice(profileId: profileId, periodStart: period.start, periodEnd: period.end)
         let computed = try compute(
             store: store, profileId: profileId, period: period, now: now, calendar: calendar
         )
@@ -475,10 +478,13 @@ public enum Invoicing {
     ) throws -> Invoice? {
         // An issued document for this period stays exactly as it was, even if the
         // retainer has since been changed or removed.
-        if let number = try store.issuedInvoiceNumber(profileId: profileId, periodStart: period.start),
+        if let number = try store.issuedInvoiceNumber(
+            profileId: profileId, periodStart: period.start, periodEnd: period.end
+        ),
            let stored = try store.issuedDocument(number: number) {
             return stored.invoice
         }
+        try store.ensureNoOverlappingInvoice(profileId: profileId, periodStart: period.start, periodEnd: period.end)
         guard let profile = try store.profile(id: profileId),
               let retainer = try store.retainer(profileId: profileId), retainer.isSet,
               retainer.coversMonth(containing: period.start, calendar: calendar),
@@ -1003,9 +1009,10 @@ extension Store {
         return try database.transaction {
             // A credit never reuses the original's number; only a regular invoice
             // reopens the one it already had for this period.
+            let end = Int64(periodEnd.timeIntervalSince1970)
             if creditFor == nil, let row = try database.query(
-                "SELECT * FROM invoices WHERE profile_id = ? AND period_start = ? AND is_credit = 0;",
-                [.int(profileId), .int(start)]
+                "SELECT * FROM invoices WHERE profile_id = ? AND period_start = ? AND period_end = ? AND is_credit = 0;",
+                [.int(profileId), .int(start), .int(end)]
             ).first, let number = row.string("number") {
                 if let stored = try issuedDocument(number: number) {
                     // The document is frozen. Only the PO may still be filled in
@@ -1250,13 +1257,67 @@ extension Store {
         try database.run("DELETE FROM invoices WHERE number = ?;", [.text(number)])
     }
 
-    /// The number already handed out for this client and period, if any. A credit
-    /// note does not count: the period belongs to its regular invoice.
+    /// The number already handed out for this client and exact period, if any.
+    /// Matches both ends, so a week and two weeks starting on the same day cannot
+    /// silently share one document. A credit note does not count.
+    public func issuedInvoiceNumber(profileId: Int64, periodStart: Date, periodEnd: Date) throws -> String? {
+        try database.query(
+            """
+            SELECT number FROM invoices
+            WHERE profile_id = ? AND period_start = ? AND period_end = ? AND is_credit = 0;
+            """,
+            [
+                .int(profileId),
+                .int(Int64(periodStart.timeIntervalSince1970)),
+                .int(Int64(periodEnd.timeIntervalSince1970)),
+            ]
+        ).first?.string("number")
+    }
+
+    /// The number already handed out for a client whose start day matches. Kept
+    /// for callers that only know the start, but issue checks use the exact period.
     public func issuedInvoiceNumber(profileId: Int64, periodStart: Date) throws -> String? {
         try database.query(
             "SELECT number FROM invoices WHERE profile_id = ? AND period_start = ? AND is_credit = 0;",
             [.int(profileId), .int(Int64(periodStart.timeIntervalSince1970))]
         ).first?.string("number")
+    }
+
+    /// An issued invoice of this client whose period overlaps [start, end), if
+    /// any. Used to stop double invoicing before a document is written.
+    public func overlappingIssuedInvoice(
+        profileId: Int64, periodStart: Date, periodEnd: Date
+    ) throws -> IssuedInvoice? {
+        let start = Int64(periodStart.timeIntervalSince1970)
+        let end = Int64(periodEnd.timeIntervalSince1970)
+        return try database.query(
+            """
+            SELECT i.number, i.profile_id, p.name AS profile_name, i.period_start,
+                   i.period_end, i.issued_at, i.due_at, i.paid_at, i.total_cents,
+                   i.currency, i.po_number, i.is_credit, i.credit_for,
+                   (i.content IS NOT NULL) AS has_snapshot, i.sent_at, i.send_error
+            FROM invoices i JOIN profiles p ON p.id = i.profile_id
+            WHERE i.profile_id = ? AND i.is_credit = 0
+              AND i.period_start < ? AND i.period_end > ?
+            ORDER BY i.period_start LIMIT 1;
+            """,
+            [.int(profileId), .int(end), .int(start)]
+        ).first.flatMap(issuedInvoice(from:))
+    }
+
+    /// Refuses a new invoice when another one already covers part of the same
+    /// days, and explains which document and days are in the way.
+    public func ensureNoOverlappingInvoice(
+        profileId: Int64, periodStart: Date, periodEnd: Date
+    ) throws {
+        guard let existing = try overlappingIssuedInvoice(
+            profileId: profileId, periodStart: periodStart, periodEnd: periodEnd
+        ) else { return }
+        let last = Formatting.calendar.date(byAdding: .day, value: -1, to: existing.periodEnd) ?? existing.periodEnd
+        let range = "\(Formatting.day(existing.periodStart)) – \(Formatting.day(last))"
+        throw TrackerError.invalidRange(
+            "this period overlaps invoice \(existing.number) (\(range))"
+        )
     }
 
     /// The number of the credit note already made for an invoice, if any. Only

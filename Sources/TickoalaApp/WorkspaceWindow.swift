@@ -1,19 +1,19 @@
 import SwiftUI
 import TickoalaCore
 
-/// The one work window: Today, Hours, Customers and Invoicing in a single place.
-/// The menu bar stays the fastest way to start and stop; this is where the work
-/// is reviewed, corrected and invoiced. The separate windows stay available for
-/// working side by side.
+/// The one work window: Today, Hours, Customers, Invoicing and Settings in a
+/// single place. The menu bar stays the fastest way to start and stop; every
+/// route in the app brings this window to the right destination.
 struct WorkspaceWindow: View {
     @ObservedObject var model: AppModel
-    @State private var destination: Destination = .today
+    @AppStorage("workspace-destination") private var destinationRaw = Destination.today.rawValue
 
     enum Destination: String, CaseIterable, Identifiable {
         case today
         case hours
         case customers
         case invoicing
+        case settings
 
         var id: String { rawValue }
 
@@ -23,6 +23,7 @@ struct WorkspaceWindow: View {
             case .hours: return "Hours"
             case .customers: return "Customers"
             case .invoicing: return "Invoicing"
+            case .settings: return "Settings"
             }
         }
 
@@ -32,57 +33,152 @@ struct WorkspaceWindow: View {
             case .hours: return "clock"
             case .customers: return "person.2"
             case .invoicing: return "doc.text"
+            case .settings: return "gearshape"
             }
         }
+
+        static var workDestinations: [Destination] { [.today, .hours, .customers, .invoicing] }
+    }
+
+    private var destination: Destination {
+        get { Destination(rawValue: destinationRaw) ?? .today }
+        nonmutating set { destinationRaw = newValue.rawValue }
+    }
+
+    private var destinationBinding: Binding<Destination> {
+        Binding(get: { destination }, set: { destinationRaw = $0.rawValue })
     }
 
     var body: some View {
-        HSplitView {
+        // A plain HStack keeps the panes inside the window: in an HSplitView a
+        // pane whose content has a wider ideal pushed the whole pane past the
+        // window edge, so the table was clipped instead of compressed.
+        HStack(spacing: 0) {
             sidebar
-                .frame(minWidth: 170, idealWidth: 190, maxWidth: 240)
+                .frame(width: 200)
+            Divider()
             content
-                .frame(minWidth: 700, maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 900, minHeight: 560)
+        // The widest pane is the block table; at 1100 the sidebar and the whole
+        // table fit side by side without squeezing any column.
+        .frame(minWidth: 1100, minHeight: 560)
         .tickoalaWindowBackground()
         .onAppear(perform: applyRequestedTab)
         .onChange(of: model.requestedWorkspaceTab) { _ in applyRequestedTab() }
+        .sheet(isPresented: $model.showWelcomeSheet) {
+            WelcomeView(model: model)
+        }
+        .sheet(isPresented: Binding(
+            get: { model.pendingWifiProjectSelection != nil },
+            set: { if !$0 { model.cancelWifiProjectSelection() } }
+        )) {
+            ProjectPromptWindow(model: model)
+        }
+        .sheet(item: Binding(
+            get: { model.projectsSheetProfileId.map(ProfileBox.init) },
+            set: { model.projectsSheetProfileId = $0?.id }
+        )) { box in
+            ProjectsWindow(model: model, initialProfileId: box.id, onManageCustomers: {
+                model.projectsSheetProfileId = nil
+                destination = .customers
+            })
+        }
     }
+
+    private struct ProfileBox: Identifiable { var id: Int64 }
 
     private func applyRequestedTab() {
         if let raw = model.requestedWorkspaceTab, let requested = Destination(rawValue: raw) {
-            destination = requested
+            destinationRaw = requested.rawValue
         }
         model.requestedWorkspaceTab = nil
     }
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            List(selection: $destination) {
-                ForEach(Destination.allCases) { item in
-                    Label(item.label, systemImage: item.symbol)
-                        .tag(item)
-                        .accessibilityLabel(item.label)
+            List(selection: destinationBinding) {
+                Section {
+                    ForEach(Destination.workDestinations) { item in
+                        Label(item.label, systemImage: item.symbol)
+                            .tag(item)
+                            .accessibilityLabel(item.label)
+                    }
                 }
             }
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
+
             Divider()
-            HStack {
+            statusFooter
+            Divider()
+            Button {
+                destinationRaw = Destination.settings.rawValue
+            } label: {
+                Label("Settings", systemImage: "gearshape")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .foregroundStyle(destination == .settings ? Color.accentColor : Color.primary)
+            .accessibilityLabel("Settings")
+        }
+        .background(Color(nsColor: .tickoalaWindow))
+    }
+
+    @ViewBuilder
+    private var statusFooter: some View {
+        let running = model.status?.profiles.first(where: { $0.runningEntry != nil })
+        let paused = model.status?.profiles.first(where: { $0.mode == .paused })
+        VStack(alignment: .leading, spacing: 6) {
+            if let running, let entry = running.runningEntry {
                 Button {
-                    NSApp.activateForUI()
+                    destinationRaw = Destination.today.rawValue
                 } label: {
-                    Text(model.status?.mode.label ?? "Stopped")
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("\(running.profile.name) · \(entry.projectId.flatMap { id in model.projects(for: running.profile.id).first(where: { $0.id == id })?.label } ?? "no project")")
+                            .font(.callout)
+                            .lineLimit(1)
+                        Text(Formatting.duration(running.elapsedCurrent))
+                            .font(.headline)
+                            .monospacedDigit()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                HStack(spacing: 6) {
+                    Button("Pause") { model.pause(profileId: running.profile.id) }
+                    Button("Stop") { model.stop(profileId: running.profile.id) }
+                }
+                .controlSize(.small)
+            } else if let paused {
+                Button {
+                    destinationRaw = Destination.today.rawValue
+                } label: {
+                    Text("\(paused.profile.name) · Paused")
                         .font(.callout)
-                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 .buttonStyle(.plain)
-                Spacer()
+                HStack(spacing: 6) {
+                    Button("Resume") { model.resume(profileId: paused.profile.id) }
+                    Button("End workday") { model.stop(profileId: paused.profile.id) }
+                }
+                .controlSize(.small)
+            } else {
+                Text("No timer active")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Text("Start from Today or the menu bar")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
-            .padding(10)
         }
-        .background(Color(nsColor: .tickoalaWindow))
+        .padding(10)
     }
 
     @ViewBuilder
@@ -91,27 +187,38 @@ struct WorkspaceWindow: View {
         case .today:
             MainWindow(
                 model: model,
-                onOpenHours: { destination = .hours },
-                onOpenInvoicing: { destination = .invoicing },
+                onOpenHours: { destinationRaw = Destination.hours.rawValue },
+                onOpenInvoicing: {
+                    model.requestedInvoicingSection = "documents"
+                    destinationRaw = Destination.invoicing.rawValue
+                },
                 onOpenHoursFor: { profileId in
                     model.profileFilter = profileId
+                    model.tagFilter = nil
+                    model.period = .day
                     model.anchor = Date()
-                    destination = .hours
-                }
+                    destinationRaw = Destination.hours.rawValue
+                },
+                onOpenCustomers: { destinationRaw = Destination.customers.rawValue },
+                onOpenSettings: { destinationRaw = Destination.settings.rawValue }
             )
         case .hours:
-            OverviewWindow(model: model)
+            OverviewWindow(model: model, onOpenProjects: { profileId in
+                model.projectsSheetProfileId = profileId
+            })
         case .customers:
             CustomersWindow(model: model)
         case .invoicing:
             InvoicingPane(model: model)
+        case .settings:
+            SettingsWindow(model: model)
         }
     }
 }
 
-/// The four invoicing tasks under one roof: the monthly documents, the costs and
-/// the VAT return. The document itself opens from here, and a VAT figure can jump
-/// back to the document behind it.
+/// The four invoicing tasks under one roof: the documents, the costs and the VAT
+/// return. The document itself opens from here, and a VAT figure jumps back to
+/// the document behind it and returns to the same VAT selection on close.
 private struct InvoicingPane: View {
     @ObservedObject var model: AppModel
     @State private var section: Section = .documents
@@ -156,6 +263,7 @@ private struct InvoicingPane: View {
                 VATWindow(
                     model: model,
                     onOpenInvoice: { number in
+                        model.invoiceOpenedFromVAT = true
                         model.focusedInvoiceNumber = number
                         section = .documents
                     }

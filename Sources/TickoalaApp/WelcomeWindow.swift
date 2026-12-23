@@ -9,7 +9,6 @@ struct WelcomeView: View {
     @ObservedObject var model: AppModel
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -121,9 +120,12 @@ struct WelcomeView: View {
                 set: { model.launchAtLogin.setEnabled($0) }
             ))
             if let error = model.launchAtLogin.errorMessage {
-                Text(error)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(error).foregroundStyle(.primary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
                 Button("Open Login Items") {
                     model.launchAtLogin.openLoginItemsSettings()
                 }
@@ -135,11 +137,11 @@ struct WelcomeView: View {
 
     private var footer: some View {
         HStack {
-            Text("You can find this screen later via **Welcome screen** in the menu.")
+            Text("You can find this screen later under **Settings → General**.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Spacer()
-            Button(model.allProfiles.isEmpty ? "Add your first customer" : "Get started") {
+            Button(model.allProfiles.isEmpty ? "Add your first customer" : "Go to Today") {
                 getStarted()
             }
             .keyboardShortcut(.defaultAction)
@@ -147,21 +149,18 @@ struct WelcomeView: View {
         .padding(12)
     }
 
-    /// A new user lands on the first customer, then the first project, then the
-    /// timer. An existing user goes straight to the work window.
+    /// A new user lands on the first customer and its first project, then the
+    /// timer. An existing user goes straight back to Today in the work window.
     private func getStarted() {
         dismiss()
         NSApp.activateForUI()
         if model.allProfiles.isEmpty {
-            model.wantsNewCustomerForm = true
-            openWindow(id: "customers")
+            model.showCustomers(newCustomer: true)
+        } else if let first = model.activeProfiles.first, model.projects(for: first.id).isEmpty {
+            model.selectedCustomerId = first.id
+            model.openWorkspace(tab: "customers")
         } else {
-            if let first = model.activeProfiles.first, model.projects(for: first.id).isEmpty {
-                model.selectedCustomerId = first.id
-                openWindow(id: "customers")
-            } else {
-                openWindow(id: "main")
-            }
+            model.openWorkspace(tab: "today")
         }
     }
 }

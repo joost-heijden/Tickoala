@@ -36,6 +36,15 @@ public struct DateRange: Equatable, Sendable {
 public struct ProjectTotal: Equatable, Sendable {
     public var label: String
     public var total: TimeInterval
+    /// The project behind this line, when it still exists. Lets a total open the
+    /// blocks it was built from.
+    public var projectId: Int64? = nil
+
+    public init(label: String, total: TimeInterval, projectId: Int64? = nil) {
+        self.label = label
+        self.total = total
+        self.projectId = projectId
+    }
 }
 
 /// The hours of one client within the window, with the hourly rate. The amount is
@@ -305,12 +314,14 @@ public enum Reporting {
             var totals: [ProjectTotal] = []
             for (projectId, value) in seconds {
                 let label: String
+                var existingId: Int64?
                 if let projectId, let project = try store.project(id: projectId) {
                     label = project.label
+                    existingId = project.id
                 } else {
                     label = "(no project)"
                 }
-                totals.append(ProjectTotal(label: label, total: value))
+                totals.append(ProjectTotal(label: label, total: value, projectId: existingId))
             }
             totals.sort { ($0.total, $1.label) > ($1.total, $0.label) }
             return totals

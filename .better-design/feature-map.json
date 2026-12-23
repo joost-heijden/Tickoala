@@ -1,0 +1,302 @@
+{
+  "version": 1,
+  "product": "Tickoala",
+  "features": [
+    {
+      "id": "werkdag",
+      "name": "Werkdag",
+      "flows": [
+        {
+          "id": "van-introductie-naar-timer",
+          "name": "Van introductie naar timer",
+          "steps": [
+            {
+              "name": "Welkom",
+              "route": "welcome",
+              "screen": "WelcomeView",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Klant en eerste project",
+              "route": "customers",
+              "screen": "CustomersWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Starten en stoppen",
+              "route": "main",
+              "screen": "MainWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Project kiezen bij aankomst",
+              "route": "project-prompt",
+              "screen": "ProjectPromptWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Snel starten",
+              "screen": "MenuContent",
+              "components": [],
+              "data": []
+            }
+          ]
+        }
+      ],
+      "components": []
+    },
+    {
+      "id": "uren",
+      "name": "Uren",
+      "flows": [
+        {
+          "id": "controleren-en-corrigeren",
+          "name": "Controleren en corrigeren",
+          "steps": [
+            {
+              "name": "Dag, week of maand",
+              "route": "main",
+              "screen": "OverviewWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Correctie in los venster",
+              "route": "overview",
+              "screen": "OverviewWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Bewerken",
+              "route": "main",
+              "screen": "EntryEditor",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Toevoegen",
+              "route": "main",
+              "screen": "AddEntrySheet",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Tijdlijn",
+              "route": "main",
+              "screen": "TimelinePane",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Grafiek",
+              "route": "main",
+              "screen": "ChartPane",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Heatmap",
+              "route": "main",
+              "screen": "HeatmapPane",
+              "components": [],
+              "data": []
+            }
+          ]
+        }
+      ],
+      "components": []
+    },
+    {
+      "id": "klanten",
+      "name": "Klanten",
+      "flows": [
+        {
+          "id": "klant-en-projecten-beheren",
+          "name": "Klant en projecten beheren",
+          "steps": [
+            {
+              "name": "Lijst",
+              "route": "main",
+              "screen": "CustomersWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Toevoegen",
+              "route": "customers",
+              "screen": "AddCustomerSheet",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Los detail",
+              "route": "customer-detail",
+              "screen": "CustomerDetailWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Projectbeheer",
+              "route": "projects",
+              "screen": "ProjectsWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Project toevoegen",
+              "route": "projects",
+              "screen": "AddProjectSheet",
+              "components": [],
+              "data": []
+            }
+          ]
+        }
+      ],
+      "components": []
+    },
+    {
+      "id": "facturatie",
+      "name": "Facturatie",
+      "flows": [
+        {
+          "id": "van-kosten-naar-aangifte",
+          "name": "Van kosten naar aangifte",
+          "steps": [
+            {
+              "name": "Kosten",
+              "route": "main",
+              "screen": "ExpensesWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Losse uitgaven",
+              "route": "expenses",
+              "screen": "ExpensesWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Uitgave",
+              "route": "main",
+              "screen": "ExpenseSheet",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Factuuroverzicht",
+              "route": "main",
+              "screen": "InvoicesWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Losse facturen",
+              "route": "invoices",
+              "screen": "InvoicesWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Historie",
+              "route": "main",
+              "screen": "InvoiceDetailSheet",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Btw",
+              "route": "main",
+              "screen": "VATWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Losse btw",
+              "route": "vat",
+              "screen": "VATWindow",
+              "components": [],
+              "data": []
+            }
+          ]
+        }
+      ],
+      "components": []
+    },
+    {
+      "id": "instellingen",
+      "name": "Instellingen",
+      "flows": [
+        {
+          "id": "voorkeuren-en-beheer",
+          "name": "Voorkeuren en beheer",
+          "steps": [
+            {
+              "name": "Algemeen",
+              "route": "settings",
+              "screen": "GeneralSettings",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Beheer",
+              "route": "settings",
+              "screen": "ManageSettings",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Detectie",
+              "route": "settings",
+              "screen": "DetectionSettings",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Werkdag",
+              "route": "settings",
+              "screen": "BreakWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Losse werkdag",
+              "route": "break-settings",
+              "screen": "BreakWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Factuurinstellingen",
+              "route": "settings",
+              "screen": "InvoiceSettingsWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Losse factuurinstellingen",
+              "route": "invoice-settings",
+              "screen": "InvoiceSettingsWindow",
+              "components": [],
+              "data": []
+            },
+            {
+              "name": "Updates",
+              "route": "settings",
+              "screen": "UpdateSettings",
+              "components": [],
+              "data": []
+            }
+          ]
+        }
+      ],
+      "components": []
+    }
+  ]
+}
+

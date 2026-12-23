@@ -45,9 +45,7 @@ struct ProjectPromptWindow: View {
             }
         }
         .padding(18)
-        // Fill the window: otherwise the background only covers the content and
-        // shows as a white stripe on a grey window.
-        .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(width: 380, height: 280, alignment: .topLeading)
         .tickoalaWindowBackground()
     }
 }

@@ -5,11 +5,13 @@ import TickoalaCore
 /// project. Project numbers are unique within one customer.
 struct ProjectsWindow: View {
     @ObservedObject var model: AppModel
-    @Environment(\.openWindow) private var openWindow
+    var initialProfileId: Int64? = nil
+    var onManageCustomers: (() -> Void)? = nil
     @State private var showingAdd = false
+    @State private var chosenProfileId: Int64?
 
     private var profileId: Int64? {
-        model.projectsWindowProfileId ?? model.selectedCustomerId ?? model.profiles.first?.profile.id
+        chosenProfileId ?? initialProfileId ?? model.projectsWindowProfileId ?? model.selectedCustomerId ?? model.profiles.first?.profile.id
     }
 
     var body: some View {
@@ -28,6 +30,7 @@ struct ProjectsWindow: View {
         .frame(minWidth: 620, minHeight: 420)
         .tickoalaWindowBackground()
         .onAppear {
+            chosenProfileId = profileId
             if model.projectsWindowProfileId == nil {
                 model.projectsWindowProfileId = profileId
             }
@@ -43,7 +46,7 @@ struct ProjectsWindow: View {
         HStack {
             Picker("Customer", selection: Binding(
                 get: { profileId },
-                set: { model.projectsWindowProfileId = $0 }
+                set: { chosenProfileId = $0; model.projectsWindowProfileId = $0 }
             )) {
                 ForEach(model.profiles, id: \.profile.id) { item in
                     Text(item.profile.name).tag(Int64?.some(item.profile.id))
@@ -53,7 +56,7 @@ struct ProjectsWindow: View {
 
             Button("Manage customers") {
                 NSApp.activateForUI()
-                openWindow(id: "customers")
+                onManageCustomers?()
             }
             .fixedSize()
 
@@ -80,7 +83,7 @@ struct ProjectsWindow: View {
                 .multilineTextAlignment(.center)
             Button("Manage customers") {
                 NSApp.activateForUI()
-                openWindow(id: "customers")
+                onManageCustomers?()
             }
             Spacer()
         }
@@ -127,8 +130,12 @@ struct ProjectsWindow: View {
                 Text("Active project: \(active.label)")
                     .foregroundStyle(.secondary)
             } else {
-                Text("No active project chosen yet — the tracker will not start automatically.")
-                    .foregroundStyle(.orange)
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text("No active project chosen yet — the tracker will not start automatically.")
+                        .foregroundStyle(.primary)
+                }
             }
             Spacer()
             if let error = model.errorMessage {

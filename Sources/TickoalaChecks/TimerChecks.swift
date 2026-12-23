@@ -377,3 +377,39 @@ func timerChecks() {
         }
     }
 }
+
+func timerSwitchChecks() {
+    suite("Switching timers") {
+        test("starting another client closes the running block at the same moment") {
+            let fixture = try Fixture()
+            try fixture.project(fixture.profileA)
+            try fixture.project(fixture.profileB, number: "2501", name: "Research")
+
+            _ = try fixture.tracker.start(profileId: fixture.profileA.id, now: at("2026-12-23 09:00"))
+            let started = try fixture.tracker.start(profileId: fixture.profileB.id, now: at("2026-12-23 10:15"))
+
+            let running = try fixture.store.runningEntries()
+            expectEqual(running.count, 1, "only one timer runs")
+            expectEqual(running.first?.profileId, fixture.profileB.id)
+            expect(try fixture.store.runningEntry(profileId: fixture.profileA.id) == nil, "the first client's block is closed")
+            let closed = try expectNotNil(try fixture.store.entries(from: at("2026-12-23 00:00"), to: at("2026-12-24 00:00"), profileId: fixture.profileA.id).first)
+            expectEqual(closed.endedAt, at("2026-12-23 10:15"), "the old block ends where the new one starts")
+            expectEqual(closed.status, .completed)
+            expectEqual(started.startedAt, at("2026-12-23 10:15"))
+        }
+
+        test("an automatic arrival on another project closes the previous running block") {
+            let fixture = try Fixture()
+            try fixture.project(fixture.profileA)
+            try fixture.project(fixture.profileB, number: "2501", name: "Research")
+            _ = try fixture.event("Office A", .start, "2026-12-23 09:00")
+            _ = try fixture.event("Office A", .stop, "2026-12-23 10:00")
+            // A forced switch at the same event time leaves only one block running.
+            let atTime = at("2026-12-23 10:00")
+            try fixture.tracker.cancelPendingStop(profileId: fixture.profileA.id)
+            _ = try fixture.tracker.start(profileId: fixture.profileB.id, now: atTime)
+            expectEqual(try fixture.store.runningEntries().count, 1)
+            expectEqual(try fixture.store.runningEntries().first?.profileId, fixture.profileB.id)
+        }
+    }
+}

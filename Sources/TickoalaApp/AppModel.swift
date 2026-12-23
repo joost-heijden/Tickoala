@@ -197,6 +197,19 @@ final class AppModel: ObservableObject {
     @Published private(set) var overviewByProject: [ProjectTotal] = []
     @Published private(set) var overviewByProfile: [ProfileTotal] = []
     @Published private(set) var overviewByTag: [ProjectTotal] = []
+    /// Net seconds per kind (work, travel, commute) in the shown selection.
+    @Published private(set) var overviewByKind: [EntryKind: TimeInterval] = [:]
+    /// Every tag present in the shown period and customer, regardless of the
+    /// active tag filter, so a filter never becomes invisible.
+    @Published private(set) var overviewTagOptions: [String] = []
+    /// Currencies present in the shown rows, so the chart uses the same money as
+    /// the footer instead of a different client's currency.
+    @Published private(set) var overviewCurrencies: [Currency] = []
+    /// The total over every customer and tag for the shown period, so the
+    /// personal goal stays stable while one customer is selected.
+    @Published private(set) var overviewOverallTotal: TimeInterval = 0
+    /// The currency the user picked for the chart when the selection has several.
+    @Published var preferredChartCurrency: Currency?
     /// Net hours per day, for the chart. Each day carries its per-project split,
     /// so the chart can show one total bar per day or a stacked one.
     @Published private(set) var overviewByDayProject: [DayProjectTotal] = []
@@ -258,6 +271,25 @@ final class AppModel: ObservableObject {
     private var loginObserver: AnyCancellable?
     private var wakeObserver: AnyCancellable?
 
+    /// Unsaved corrections for one block, kept on the model so switching rows,
+    /// tabs, Escape or closing the detail keeps the draft instead of throwing it
+    /// away without a word.
+    struct EntryDraft: Equatable {
+        var start: Date
+        var end: Date
+        var hasEnd: Bool
+        var note: String
+        var tags: String
+        var projectId: Int64?
+        var kind: EntryKind
+        var hasBreak: Bool
+        var pauseStart: Date
+        var pauseEnd: Date
+    }
+
+    /// Drafts keyed by block id. Removed when saved or discarded.
+    @Published var entryDrafts: [Int64: EntryDraft] = [:]
+
     struct EntryRow: Identifiable {
         var entry: TimeEntry
         var profileName: String
@@ -289,7 +321,9 @@ final class AppModel: ObservableObject {
         var seconds: TimeInterval
         /// The amount at the client's rate, in cents, for the same hours.
         var cents: Int
-        var id: String { "\(day.timeIntervalSince1970)-\(project)" }
+        /// The currency of `cents`; currencies are never added together.
+        var currency: Currency
+        var id: String { "\(day.timeIntervalSince1970)-\(project)-\(currency.rawValue)" }
     }
 
     struct WifiProjectSelection: Equatable {
@@ -364,6 +398,7 @@ final class AppModel: ObservableObject {
 
     init() {
         Self.migrateOldPreferences()
+        restoreInvoiceDrafts()
         do {
             tracker = Tracker(store: try Store(path: try Store.defaultDatabasePath()))
         } catch {
@@ -441,6 +476,33 @@ final class AppModel: ObservableObject {
                 defaults.set(value, forKey: key)
             }
         }
+    }
+
+    private struct InvoiceDraftStore: Codable {
+        var po: [String: String]
+        var email: [String: String]
+        var csv: [String: Bool]
+        var hoursPDF: [String: Bool]
+    }
+
+    /// Draft inputs per customer and exact period survive quitting as well as tab
+    /// switches. Kept in UserDefaults because it is unsaved UI state, not data.
+    private func persistInvoiceDrafts() {
+        let store = InvoiceDraftStore(
+            po: invoiceDraftPO, email: invoiceDraftEmail,
+            csv: invoiceDraftAttachCSV, hoursPDF: invoiceDraftAttachHoursPDF
+        )
+        guard let data = try? JSONEncoder().encode(store) else { return }
+        UserDefaults.standard.set(data, forKey: Self.invoiceDraftsKey)
+    }
+
+    private func restoreInvoiceDrafts() {
+        guard let data = UserDefaults.standard.data(forKey: Self.invoiceDraftsKey),
+              let store = try? JSONDecoder().decode(InvoiceDraftStore.self, from: data) else { return }
+        invoiceDraftPO = store.po
+        invoiceDraftEmail = store.email
+        invoiceDraftAttachCSV = store.csv
+        invoiceDraftAttachHoursPDF = store.hoursPDF
     }
 
     /// Stores a setting in the database, so the tracker reads the same value.
@@ -539,10 +601,20 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Confirm the switch: close the old block and start on the new network.
+    /// Confirm the switch: close the old block at the event time and start on
+    /// the new network at that same moment.
     func startNewBlockAfterNetworkSwitch() {
-        guard let pending = pendingNetworkSwitch else { return }
+        guard let pending = pendingNetworkSwitch, let tracker else { return }
         pendingNetworkSwitch = nil
+        if let running = try? tracker.store.runningEntry(profileId: pending.runningProfileId) {
+            let end = max(pending.event.at, running.startedAt)
+            try? tracker.store.updateEntry(id: running.id, endedAt: .some(end), status: .completed)
+            if var state = try? tracker.store.state(profileId: pending.runningProfileId) {
+                state.pendingStopAt = nil
+                state.pendingStopEntryId = nil
+                try? tracker.store.save(state)
+            }
+        }
         process(pending.event)
     }
 
@@ -591,15 +663,16 @@ final class AppModel: ObservableObject {
         Goal(minutes: weeklyGoalMinutes, workedSeconds: profiles.reduce(0) { $0 + $1.weekTotal })
     }
 
-    /// The goal that fits the overview's shown period, working against the shown
-    /// total so the footer matches what is on screen. A month's target is the
-    /// weekly one scaled to the days in the month, so a short week shows up as
-    /// room to catch up later in the month. ponytail: derived, add a separate
-    /// monthly setting if the scaled figure is ever wrong for someone.
+    /// The goal that fits the overview's shown period, always over every
+    /// customer and tag so selecting one client never changes your personal
+    /// goal. A month's target is the weekly one scaled to the days in the month,
+    /// so a short week shows up as room to catch up later in the month.
+    /// ponytail: derived, add a separate monthly setting if the scaled figure is
+    /// ever wrong for someone.
     var overviewGoal: Goal? {
         switch period {
-        case .day: return Goal(minutes: dailyGoalMinutes, workedSeconds: overviewTotal)
-        case .week: return Goal(minutes: weeklyGoalMinutes, workedSeconds: overviewTotal)
+        case .day: return Goal(minutes: dailyGoalMinutes, workedSeconds: overviewOverallTotal)
+        case .week: return Goal(minutes: weeklyGoalMinutes, workedSeconds: overviewOverallTotal)
         case .month: return monthGoal
         }
     }
@@ -607,7 +680,7 @@ final class AppModel: ObservableObject {
     private var monthGoal: Goal? {
         let calendar = Formatting.calendar
         let days = calendar.dateComponents([.day], from: overviewRange.start, to: overviewRange.end).day ?? 0
-        return Goal(weeklyMinutes: weeklyGoalMinutes, days: days, workedSeconds: overviewTotal)
+        return Goal(weeklyMinutes: weeklyGoalMinutes, days: days, workedSeconds: overviewOverallTotal)
     }
 
     /// Once per second: the clock and the timer state. Reports, project lists and
@@ -1405,6 +1478,45 @@ final class AppModel: ObservableObject {
         (try? tracker?.store.expenses(profileId: profileId)) ?? []
     }
 
+    enum ExpenseInvoiceState: Equatable {
+        case invoiced(String)
+        case addedAfterIssue(String)
+        case billable
+        case notBillable
+    }
+
+    /// Whether a cost is actually on an issued invoice, came in after one was
+    /// issued for its period, or is still only billable. "May be invoiced" and
+    /// "is already invoiced" are different facts.
+    func expenseInvoiceState(_ expense: Expense) -> ExpenseInvoiceState {
+        guard let tracker else { return expense.billable ? .billable : .notBillable }
+        let invoices = ((try? tracker.store.issuedInvoices()) ?? [])
+            .filter { $0.profileId == expense.profileId && !$0.isCredit }
+        for invoice in invoices {
+            guard let document = try? Invoicing.document(store: tracker.store, number: invoice.number) else { continue }
+            let matches = document.lines.contains { line in
+                line.amountCents == expense.amountCents && line.label == expense.description
+            }
+            if matches { return .invoiced(invoice.number) }
+        }
+        guard expense.billable else { return .notBillable }
+        if let invoice = invoices.first(where: {
+            expense.date >= $0.periodStart && expense.date < $0.periodEnd
+        }) {
+            return .addedAfterIssue(invoice.number)
+        }
+        return .billable
+    }
+
+    /// Exports the CSV of a frozen hour sheet, so a historical attachment matches
+    /// what the customer received even after a later correction.
+    func frozenCSV(for invoice: Invoice) -> String? {
+        guard let tracker, let profile = try? tracker.store.profile(id: invoice.profile.id),
+              let hours = try? Invoicing.storedHours(store: tracker.store, number: invoice.number)
+        else { return nil }
+        return CSVExport.export(hours: hours, profile: profile)
+    }
+
     /// Net cents of the billable expenses of a customer within a window, so the
     /// invoices window can show what will be added on top of the hours.
     func expenseTotalCents(for profileId: Int64, in range: DateRange) -> Int {
@@ -1623,7 +1735,37 @@ final class AppModel: ObservableObject {
 
     func start(profileId: Int64) {
         pendingWifiProjectSelection = nil
-        perform { try $0.start(profileId: profileId) }
+        guard let tracker else { return }
+        do {
+            let other = try tracker.store.runningEntries().first { $0.profileId != profileId }
+            let before = try tracker.store.runningEntries()
+            let entry = try tracker.start(profileId: profileId)
+            if let other, !before.contains(where: { $0.profileId == profileId }) {
+                let previous = other
+                record("Switch timer",
+                    perform: { [weak self] in
+                        guard let store = self?.tracker?.store else { return }
+                        try? store.deleteEntry(id: entry.id)
+                        try? store.updateEntry(
+                            id: previous.id, endedAt: .some(nil), status: .running
+                        )
+                        var state = (try? store.state(profileId: previous.profileId))
+                            ?? ProfileState(profileId: previous.profileId)
+                        state.paused = false
+                        state.pendingStopAt = nil
+                        state.pendingStopEntryId = nil
+                        try? store.save(state)
+                    },
+                    revert: { [weak self] in
+                        guard let tracker = self?.tracker else { return }
+                        _ = try? tracker.stop(profileId: previous.profileId)
+                        _ = try? tracker.start(profileId: profileId)
+                    })
+            }
+            refresh()
+        } catch {
+            errorMessage = "\(error)"
+        }
     }
 
     func stop(profileId: Int64) {
@@ -1645,6 +1787,17 @@ final class AppModel: ObservableObject {
                 profileId: profileFilter, tag: tagsEnabled ? tagFilter : nil
             )
             var entries = try tracker.store.entries(from: report.range.start, to: report.range.end, profileId: profileFilter)
+            // Keep the full list's tags so a filter control never disappears when
+            // the selected customer has no block with that tag.
+            var tags: [String] = []
+            var seenTags = Set<String>()
+            for entry in entries where entry.kind == .work {
+                for tag in entry.tags {
+                    let key = tag.lowercased()
+                    if seenTags.insert(key).inserted { tags.append(tag) }
+                }
+            }
+            overviewTagOptions = tags.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
             // The tag filter narrows the table and the footer totals only; the
             // tag breakdown keeps every tag, so the filter stays switchable.
             if tagsEnabled, let tagFilter {
@@ -1652,25 +1805,26 @@ final class AppModel: ObservableObject {
                     entry.tags.contains { $0.caseInsensitiveCompare(tagFilter) == .orderedSame }
                 }
             }
-            // The automatic deduction belongs to a client-day, not to one block.
-            // Show it on the first block of that day, so a day with several blocks
-            // does not show the same break more than once. Entries arrive sorted by
-            // start time.
-            var firstEntryOfDay: [ProfileDay: Int64] = [:]
-            for entry in entries {
+            // The automatic deduction belongs to a client-day and is shared over
+            // that day's work blocks proportionally, exactly as the report, chart
+            // and invoice split it. One day therefore has one answer everywhere.
+            var workSecondsByDay: [ProfileDay: TimeInterval] = [:]
+            for entry in entries where entry.kind == .work {
                 let key = ProfileDay(profileId: entry.profileId, day: Formatting.calendar.startOfDay(for: entry.startedAt))
-                if firstEntryOfDay[key] == nil { firstEntryOfDay[key] = entry.id }
+                workSecondsByDay[key, default: 0] += entry.duration()
             }
             overviewEntries = try entries.map { entry in
                 let profile = try tracker.store.profile(id: entry.profileId)
                 let key = ProfileDay(profileId: entry.profileId, day: Formatting.calendar.startOfDay(for: entry.startedAt))
                 var breakDisplay = entry.breakDuration
                 var breakIsAutomatic = false
-                if breakDisplay == 0,
-                   let automatic = report.breakByProfileDay[key], automatic > 0,
-                   firstEntryOfDay[key] == entry.id {
-                    breakDisplay = automatic
-                    breakIsAutomatic = true
+                if entry.kind == .work, entry.breakDuration == 0,
+                   let automatic = report.breakByProfileDay[key], automatic > 0 {
+                    let dayTotal = workSecondsByDay[key] ?? 0
+                    if dayTotal > 0 {
+                        breakDisplay = automatic * entry.duration() / dayTotal
+                        breakIsAutomatic = breakDisplay > 0
+                    }
                 }
                 let base = try entry.projectId.flatMap { try tracker.store.project(id: $0) }?.label ?? "(no project)"
                 let projectLabel = entry.kind == .work ? base : "\(base) · \(entry.kind.label)"
@@ -1685,11 +1839,21 @@ final class AppModel: ObservableObject {
                     durationDisplay: max(0, entry.duration() - (breakIsAutomatic ? breakDisplay : 0))
                 )
             }
+            let currencies = Set(overviewEntries.map(\.currency))
+            overviewCurrencies = currencies.sorted { $0.rawValue < $1.rawValue }
+            // The personal goal stays stable while one customer is inspected.
+            if profileFilter != nil || (tagsEnabled && tagFilter != nil) {
+                let whole = try Reporting.report(store: tracker.store, range: report.range)
+                overviewOverallTotal = whole.netTotal
+            } else {
+                overviewOverallTotal = report.netTotal
+            }
             overviewTotal = report.netTotal
             overviewBreak = report.breakDeduction
-            overviewByProject = report.byProject
+            overviewByProject = report.byProjectNet
             overviewByProfile = report.byProfile
             overviewByTag = report.byTag
+            overviewByKind = report.byKind
             overviewAmounts = report.amountsByCurrency
             overviewByDayProject = try chartRows(store: tracker.store, report: report, entries: entries)
             heatmapCells = Heatmap.cells(entries: entries)
@@ -1700,7 +1864,9 @@ final class AppModel: ObservableObject {
 
     /// The per-day, per-project hours and amounts the chart plots. Built from the
     /// same entries the table shows, so a tag or customer filter is reflected
-    /// here too. The amount uses the client's rate for the entry's kind.
+    /// here too. Work uses the same net hours as the table and footer (automatic
+    /// break charged to the day); travel and commute keep their own rate and
+    /// currency, so the chart and footer always tell one story.
     private func chartRows(
         store: Store,
         report: Report,
@@ -1709,54 +1875,93 @@ final class AppModel: ObservableObject {
         let calendar = Formatting.calendar
         var projectCache: [Int64: String] = [:]
         var profileCache: [Int64: Profile] = [:]
-        // Second pass groups both figures at once; a tuple keyed by day then label.
-        var grouped: [Date: [String: (seconds: TimeInterval, cents: Int)]] = [:]
-        for entry in entries {
-            guard entry.kind == .work else { continue }
+        // Work seconds per client and day, the base for the automatic deduction.
+        var workDayTotal: [ProfileDay: TimeInterval] = [:]
+        for entry in entries where entry.kind == .work {
             let day = calendar.startOfDay(for: entry.startedAt)
-            let label: String
+            workDayTotal[ProfileDay(profileId: entry.profileId, day: day), default: 0] += entry.duration()
+        }
+        struct Key: Hashable { var label: String; var currency: Currency }
+        var grouped: [Date: [Key: (seconds: TimeInterval, cents: Int)]] = [:]
+        for entry in entries {
+            let day = calendar.startOfDay(for: entry.startedAt)
+            let profile: Profile?
+            if let cached = profileCache[entry.profileId] {
+                profile = cached
+            } else {
+                profile = try store.profile(id: entry.profileId)
+                if let profile { profileCache[entry.profileId] = profile }
+            }
+            let baseLabel: String
             if let projectId = entry.projectId {
                 if let cached = projectCache[projectId] {
-                    label = cached
+                    baseLabel = cached
                 } else {
                     let project = try store.project(id: projectId)
-                    label = project?.label ?? "(no project)"
-                    projectCache[projectId] = label
+                    baseLabel = project?.label ?? "(no project)"
+                    projectCache[projectId] = baseLabel
                 }
             } else {
-                label = "(no project)"
+                baseLabel = "(no project)"
             }
-            var profile = profileCache[entry.profileId]
-            if profile == nil {
-                profile = try store.profile(id: entry.profileId)
-                profileCache[entry.profileId] = profile
+            let label = entry.kind == .work ? baseLabel : "\(baseLabel) · \(entry.kind.label)"
+            var seconds = entry.duration()
+            if entry.kind == .work {
+                let key = ProfileDay(profileId: entry.profileId, day: day)
+                let dayTotal = workDayTotal[key] ?? 0
+                let deducted = min(report.breakByProfileDay[key] ?? 0, dayTotal)
+                let share = dayTotal > 0 ? max(0, dayTotal - deducted) / dayTotal : 1
+                seconds *= share
             }
-            let seconds = entry.duration()
-            let cents = profile?.amountCents(for: seconds) ?? 0
-            var bucket = grouped[day, default: [:]][label, default: (0, 0)]
+            let currency = profile?.currency ?? .eur
+            let cents: Int
+            if let profile {
+                if entry.kind == .work {
+                    cents = profile.amountCents(for: seconds)
+                } else if entry.kind == .travel {
+                    cents = profile.amountCents(for: seconds, rateCents: profile.rateCents(for: .travel))
+                } else {
+                    cents = profile.amountCents(for: seconds, rateCents: profile.rateCents(for: .commute))
+                }
+            } else {
+                cents = 0
+            }
+            var bucket = grouped[day, default: [:]][Key(label: label, currency: currency), default: (0, 0)]
             bucket.seconds += seconds
             bucket.cents += cents
-            grouped[day, default: [:]][label] = bucket
+            grouped[day, default: [:]][Key(label: label, currency: currency)] = bucket
         }
         return grouped
             .flatMap { day, projects in
-                projects.map { DayProjectTotal(day: day, project: $0.key, seconds: $0.value.seconds, cents: $0.value.cents) }
+                projects.map { key, value in
+                    DayProjectTotal(
+                        day: day, project: key.label, seconds: value.seconds,
+                        cents: value.cents, currency: key.currency
+                    )
+                }
             }
-            .sorted { ($0.day, $0.project) < ($1.day, $1.project) }
+            .sorted { ($0.day, $0.project, $0.currency.rawValue) < ($1.day, $1.project, $1.currency.rawValue) }
     }
 
-    /// The currency of the amounts shown in the chart. Uses the single currency
-    /// in view, or the chosen customer's; euros when several currencies mix.
+    /// The chart currency comes from the rows on screen. With several currencies
+    /// the user picks one; amounts in different currencies are never added.
     var chartCurrency: Currency {
-        let currencies = Set(profiles.map { $0.profile.currency })
-        if currencies.count == 1, let only = currencies.first { return only }
-        return selectedCustomer?.currency ?? .eur
+        if overviewCurrencies.count == 1, let only = overviewCurrencies.first { return only }
+        if let preferredChartCurrency, overviewCurrencies.contains(preferredChartCurrency) {
+            return preferredChartCurrency
+        }
+        return overviewCurrencies.first ?? .eur
+    }
+
+    /// The chart rows for one currency.
+    func chartRows(for currency: Currency) -> [DayProjectTotal] {
+        overviewByDayProject.filter { $0.currency == currency }
     }
 
     /// Whether the chart has any amount at all, so the "show amount" toggle only
     /// appears when there is something to show.
     var chartHasAmount: Bool {
-        overviewByDayProject.contains { $0.cents > 0 }
+        chartRows(for: chartCurrency).contains { $0.cents > 0 }
     }
 
     var overviewRange: DateRange {
@@ -2043,10 +2248,35 @@ final class AppModel: ObservableObject {
     /// A document another pane asked to open, such as a VAT figure. The invoices
     /// view consumes it and clears it, so the same number can be requested again.
     @Published var focusedInvoiceNumber: String?
-    /// The workspace tab a Settings route asked for. The workspace consumes it.
+    /// True when the document was opened from the VAT return, so closing it
+    /// returns to the same quarter, rate and currency.
+    @Published var invoiceOpenedFromVAT = false
+    /// The VAT return's own filters live on the model so switching to an invoice
+    /// and back does not reset them.
+    @Published var vatPeriod = VATPeriod.containing(Date())
+    @Published var vatFilterRate: Int?
+    @Published var vatFilterCurrency: Currency?
+    /// Draft inputs per customer and exact period, so a PO number or attachment
+    /// choice stays with the period it belongs to and survives tab switches.
+    @Published var invoiceDraftPO: [String: String] = [:] { didSet { persistInvoiceDrafts() } }
+    @Published var invoiceDraftEmail: [String: String] = [:] { didSet { persistInvoiceDrafts() } }
+    @Published var invoiceDraftAttachCSV: [String: Bool] = [:] { didSet { persistInvoiceDrafts() } }
+    @Published var invoiceDraftAttachHoursPDF: [String: Bool] = [:] { didSet { persistInvoiceDrafts() } }
+    private static let invoiceDraftsKey = "invoice-drafts"
+    /// The workspace tab a route asked for. The workspace consumes it.
     @Published var requestedWorkspaceTab: String?
+    /// The settings tab a route asked for, consumed by the settings pane.
+    @Published var requestedSettingsTab: String?
     /// The invoicing section (documents, costs or VAT) a route asked for.
     @Published var requestedInvoicingSection: String?
+    /// The customer whose projects should open in a sheet over the workspace.
+    @Published var projectsSheetProfileId: Int64?
+    /// A customer field to focus after routing, such as a missing billing address.
+    @Published var customerFocusField: String?
+    /// Present the welcome sheet over the work window.
+    @Published var showWelcomeSheet = false
+    /// Ask the menu-bar label to bring the one work window forward.
+    @Published private(set) var shouldOpenMain = false
 
     /// Moves the invoices window one period forward or back.
     func shiftInvoicePeriod(_ direction: Int) {
@@ -2077,19 +2307,44 @@ final class AppModel: ObservableObject {
         var grossSeconds: TimeInterval
         var netSeconds: TimeInterval
         var expensesCents: Int = 0
+        /// The amounts shown on the card. For an issued invoice these come from
+        /// the frozen document, never from today's hours or rate.
         var amountCents: Int
         var subtotalCents: Int = 0
         var vatCents: Int = 0
         var totalCents: Int = 0
         var lines: [InvoiceLine] = []
         var number: String?
+        var issuedAt: Date?
+        /// The draft calculated from the data now, so a post-issue difference can
+        /// be named separately instead of silently changing the issued amount.
+        var currentSubtotalCents: Int = 0
+        var currentVatCents: Int = 0
+        var currentTotalCents: Int = 0
+        var currentLines: [InvoiceLine] = []
+        var postIssueDeltaCents: Int = 0
+        /// Another issued invoice covering part of this period, if any. Export
+        /// and send are refused before a second document is written.
+        var overlapNumber: String? = nil
+        var overlapRange: String? = nil
+        var periodStart: Date
+        var periodEnd: Date
         var highlights: Int = 0
         var id: Int64 { profile.id }
+        var isIssued: Bool { number != nil }
+        /// Stable key for draft inputs such as PO and attachment choices.
+        var draftKey: String { Self.draftKey(profileId: profile.id, start: periodStart, end: periodEnd) }
+
+        static func draftKey(profileId: Int64, start: Date, end: Date) -> String {
+            "\(profileId)|\(Int(start.timeIntervalSince1970))|\(Int(end.timeIntervalSince1970))"
+        }
     }
 
     /// Every customer whose draft invoice for the period has content, or that
     /// already has a number for it. The draft is the same calculation the final
-    /// document uses, so a retainer-only customer appears here too.
+    /// document uses, so a retainer-only customer appears here too. Once a
+    /// document is issued its frozen figures are shown, with any later change
+    /// named separately as a post-issue difference.
     func invoiceCandidates() -> [InvoiceCandidate] {
         guard let tracker else { return [] }
         let period = invoicePeriod
@@ -2098,19 +2353,62 @@ final class AppModel: ObservableObject {
             guard let draft = try? Invoicing.draft(
                 store: tracker.store, profileId: profile.id, period: period
             ) else { continue }
-            let number = try? tracker.store.issuedInvoiceNumber(profileId: profile.id, periodStart: period.start)
+            let number = try? tracker.store.issuedInvoiceNumber(
+                profileId: profile.id, periodStart: period.start, periodEnd: period.end
+            )
             if draft.grossSeconds <= 0 && !draft.hasAmounts && number == nil { continue }
+            var subtotal = draft.subtotalCents
+            var vat = draft.vatCents
+            var total = draft.totalCents
+            var lines = draft.lines
+            var netSeconds = draft.netSeconds
+            var issuedAt: Date?
+            var overlapNumber: String?
+            var overlapRange: String?
+            if number == nil,
+               let overlap = try? tracker.store.overlappingIssuedInvoice(
+                   profileId: profile.id, periodStart: period.start, periodEnd: period.end
+               ) {
+                overlapNumber = overlap.number
+                let last = Formatting.calendar.date(byAdding: .day, value: -1, to: overlap.periodEnd) ?? overlap.periodEnd
+                overlapRange = "\(Formatting.day(overlap.periodStart)) – \(Formatting.day(last))"
+            }
+            if let number, let row = try? tracker.store.issuedInvoice(number: number) {
+                let document = try? Invoicing.document(store: tracker.store, number: number)
+                issuedAt = row.issuedAt
+                if let document {
+                    subtotal = document.subtotalCents
+                    vat = document.vatCents
+                    total = document.totalCents
+                    lines = document.lines
+                    netSeconds = document.netSeconds
+                } else {
+                    subtotal = row.totalCents
+                    vat = 0
+                    total = row.totalCents
+                }
+            }
             result.append(InvoiceCandidate(
                 profile: draft.profile,
                 grossSeconds: draft.grossSeconds,
-                netSeconds: draft.netSeconds,
+                netSeconds: netSeconds,
                 expensesCents: draft.expensesCents,
-                amountCents: draft.subtotalCents,
-                subtotalCents: draft.subtotalCents,
-                vatCents: draft.vatCents,
-                totalCents: draft.totalCents,
-                lines: draft.lines,
-                number: number
+                amountCents: subtotal,
+                subtotalCents: subtotal,
+                vatCents: vat,
+                totalCents: total,
+                lines: lines,
+                number: number,
+                issuedAt: issuedAt,
+                currentSubtotalCents: draft.subtotalCents,
+                currentVatCents: draft.vatCents,
+                currentTotalCents: draft.totalCents,
+                currentLines: draft.lines,
+                postIssueDeltaCents: draft.totalCents - total,
+                overlapNumber: overlapNumber,
+                overlapRange: overlapRange,
+                periodStart: period.start,
+                periodEnd: period.end
             ))
         }
         return result.sorted { $0.profile.name.localizedCaseInsensitiveCompare($1.profile.name) == .orderedAscending }
@@ -2292,10 +2590,18 @@ final class AppModel: ObservableObject {
         )
         var csv: Data?
         if attachCSV, let tracker {
-            let text = try CSVExport.export(
-                store: tracker.store, from: invoice.periodStart, to: invoice.periodEnd, profileId: invoice.profile.id
-            )
-            csv = Data(text.utf8)
+            // An issued invoice sends the frozen hour sheet; only a draft without
+            // one falls back to the hours recorded now.
+            if let frozen = try? Invoicing.storedHours(store: tracker.store, number: invoice.number),
+               let profile = try? tracker.store.profile(id: invoice.profile.id) {
+                csv = Data(CSVExport.export(hours: frozen, profile: profile).utf8)
+            } else {
+                let text = try CSVExport.export(
+                    store: tracker.store, from: invoice.periodStart, to: invoice.periodEnd,
+                    profileId: invoice.profile.id
+                )
+                csv = Data(text.utf8)
+            }
         }
         let message = InvoiceEmail.message(
             for: invoice, to: recipient,
@@ -2358,6 +2664,46 @@ final class AppModel: ObservableObject {
             errorMessage = "Could not export: \(error)"
             return false
         }
+    }
+
+    /// Exports the frozen hours of an issued document, so the history CSV matches
+    /// the original attachment. An old document without a stored sheet falls back
+    /// to the current export.
+    func exportIssuedCSV(_ item: Store.IssuedInvoice, to url: URL) -> Bool {
+        guard let tracker else { return false }
+        do {
+            if let stored = try Invoicing.storedHours(store: tracker.store, number: item.number),
+               let profile = try? tracker.store.profile(id: item.profileId) {
+                let csv = CSVExport.export(hours: stored, profile: profile)
+                try csv.write(to: url, atomically: true, encoding: .utf8)
+                return true
+            }
+            let csv = try CSVExport.export(
+                store: tracker.store, from: item.periodStart, to: item.periodEnd, profileId: item.profileId
+            )
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            errorMessage = "Could not export: \(error)"
+            return false
+        }
+    }
+
+    /// The Today screen exports today's blocks only; the general filtered export
+    /// lives in Hours where its period, customer and tag are visible.
+    func exportTodayCSV() -> String? {
+        guard let tracker else { return nil }
+        do {
+            let range = Reporting.range(.day, containing: Date())
+            return try CSVExport.export(store: tracker.store, from: range.start, to: range.end)
+        } catch {
+            errorMessage = "\(error)"
+            return nil
+        }
+    }
+
+    func suggestedTodayExportName() -> String {
+        "hours-\(Formatting.day(Date())).csv"
     }
 
     func invoiceSettings() -> InvoiceSettings {
@@ -2659,14 +3005,45 @@ final class AppModel: ObservableObject {
         updateUndoAvailability()
     }
 
+    /// Every route into the app goes through the one work window. These helpers
+    /// set the destination and ask the menu-bar label to bring that window up.
+    func openWorkspace(tab: String, section: String? = nil, settingsTab: String? = nil) {
+        requestedWorkspaceTab = tab
+        requestedInvoicingSection = section
+        requestedSettingsTab = settingsTab
+    }
+
+    /// Opens the workspace on the customer management pane.
+    func showCustomers(newCustomer: Bool = false, focusField: String? = nil, profileId: Int64? = nil) {
+        if let profileId { selectedCustomerId = profileId }
+        if newCustomer { wantsNewCustomerForm = true }
+        customerFocusField = focusField
+        openWorkspace(tab: "customers")
+    }
+
+    /// Opens the workspace on the settings pane, optionally on one tab.
+    func showSettings(tab: String? = nil) {
+        openWorkspace(tab: "settings", settingsTab: tab)
+    }
+
     /// The Dock icon was clicked while a window was open: show Settings again.
     func requestSettingsWindow() {
+        openWorkspace(tab: "settings")
         shouldOpenSettings = true
     }
 
     /// The label opened the window; no need to ask again.
     func acknowledgeSettingsWindow() {
         shouldOpenSettings = false
+    }
+
+    /// Bring the work window forward without changing the shown destination.
+    func requestMainWindow() {
+        shouldOpenMain = true
+    }
+
+    func acknowledgeMainWindow() {
+        shouldOpenMain = false
     }
 
     // MARK: - Undo

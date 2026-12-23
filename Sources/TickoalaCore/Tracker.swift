@@ -369,6 +369,17 @@ public final class Tracker {
         guard let projectId = state.activeProjectId, let project = try store.project(id: projectId) else {
             throw TrackerError.unknownProject("no active project for this profile")
         }
+        // Starting a timer for another client switches: the old block closes at
+        // the same moment the new one begins, so two timers never run unseen.
+        for other in try store.runningEntries() where other.profileId != profileId {
+            try store.updateEntry(
+                id: other.id, endedAt: .some(max(now, other.startedAt)), status: .completed
+            )
+            var otherState = try store.state(profileId: other.profileId)
+            otherState.pendingStopAt = nil
+            otherState.pendingStopEntryId = nil
+            try store.save(otherState)
+        }
         state.paused = false
         state.pendingStopAt = nil
         state.pendingStopEntryId = nil

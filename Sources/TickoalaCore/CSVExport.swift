@@ -100,6 +100,44 @@ public enum CSVExport {
         return ([row(header)] + rows.map { row($0.fields) }).joined(separator: "\n") + "\n"
     }
 
+    /// The CSV of a frozen hour sheet, so an original attachment stays identical
+    /// to what was sent with the invoice. The layout matches `export` above.
+    public static func export(hours: InvoiceHours, profile: Profile) -> String {
+        let calendar = Formatting.calendar
+        var rows: [[String]] = []
+        var lastIndexByDay: [Date: Int] = [:]
+        for line in hours.lines {
+            let day = calendar.startOfDay(for: line.day)
+            if line.isBreakDeduction {
+                if let index = lastIndexByDay[day] {
+                    rows[index][5] = "-" + Formatting.decimalHours(abs(line.seconds))
+                } else {
+                    rows.append([
+                        profile.name, "", Formatting.day(day), "", "",
+                        "-" + Formatting.decimalHours(abs(line.seconds)), "", "",
+                        profile.currency.rawValue, line.note ?? "", "",
+                    ])
+                }
+                continue
+            }
+            rows.append([
+                profile.name,
+                line.label,
+                Formatting.day(day),
+                line.start.map(Formatting.clock) ?? "",
+                line.end.map(Formatting.clock) ?? "",
+                "",
+                Formatting.decimalHours(line.seconds),
+                Formatting.decimalAmount(cents: profile.hourlyRateCents),
+                profile.currency.rawValue,
+                line.note ?? "",
+                "",
+            ])
+            lastIndexByDay[day] = rows.count - 1
+        }
+        return ([row(header)] + rows.map { row($0) }).joined(separator: "\n") + "\n"
+    }
+
     static func row(_ fields: [String]) -> String {
         fields.map(escape).joined(separator: ",")
     }

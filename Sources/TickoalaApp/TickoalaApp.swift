@@ -29,66 +29,6 @@ struct TickoalaApp: App {
             WorkspaceWindow(model: appDelegate.model)
         }
         .defaultSize(width: 1180, height: 760)
-
-        Window("Settings", id: "settings") {
-            SettingsWindow(model: appDelegate.model)
-        }
-        .defaultSize(width: 660, height: 560)
-
-        Window("Welcome to Tickoala", id: "welcome") {
-            WelcomeView(model: appDelegate.model)
-        }
-        .defaultSize(width: 460, height: 560)
-
-        Window("Overview", id: "overview") {
-            OverviewWindow(model: appDelegate.model)
-        }
-        .defaultSize(width: 1100, height: 560)
-
-        Window("Projects", id: "projects") {
-            ProjectsWindow(model: appDelegate.model)
-        }
-        .defaultSize(width: 760, height: 460)
-
-        Window("Customers", id: "customers") {
-            CustomersWindow(model: appDelegate.model)
-        }
-        .defaultSize(width: 820, height: 520)
-
-        Window("Customer", id: "customer-detail") {
-            CustomerDetailWindow(model: appDelegate.model)
-        }
-        .defaultSize(width: 720, height: 560)
-
-        Window("Workday settings", id: "break-settings") {
-            BreakWindow(model: appDelegate.model)
-        }
-        .defaultSize(width: 560, height: 420)
-
-        Window("Invoices", id: "invoices") {
-            InvoicesWindow(model: appDelegate.model)
-        }
-        .defaultSize(width: 760, height: 560)
-
-        Window("Expenses", id: "expenses") {
-            ExpensesWindow(model: appDelegate.model)
-        }
-        .defaultSize(width: 820, height: 480)
-
-        Window("VAT return", id: "vat") {
-            VATWindow(model: appDelegate.model)
-        }
-        .defaultSize(width: 600, height: 400)
-
-        Window("Invoice settings", id: "invoice-settings") {
-            InvoiceSettingsWindow(model: appDelegate.model)
-        }
-        .defaultSize(width: 560, height: 620)
-
-        Window("Choose project", id: "project-prompt") {
-            ProjectPromptWindow(model: appDelegate.model)
-        }
-        .defaultSize(width: 380, height: 300)
     }
 }
 
@@ -118,30 +58,38 @@ private struct MenuBarLabel: View {
             // Give the scenes a beat to come up before opening a window.
             try? await Task.sleep(nanoseconds: 300_000_000)
             NSApp.activateForUI()
-            openWindow(id: "welcome")
+            model.openWorkspace(tab: "today")
+            model.showWelcomeSheet = true
+            openWindow(id: "main")
         }
         // On the first weekday of the month the model asks for the invoices
-        // window; open it once, then acknowledge.
+        // section; open the one work window there once, then acknowledge.
         .onChange(of: model.shouldOpenInvoices) { shouldOpen in
             guard shouldOpen else { return }
             NSApp.activateForUI()
-            openWindow(id: "invoices")
+            model.openWorkspace(tab: "invoicing", section: "documents")
+            openWindow(id: "main")
             model.acknowledgeInvoiceReminder()
         }
-        // Clicking the Dock icon while a window is open asks for Settings;
-        // bringing the window back is all that is needed.
+        // The Dock click or a route asks for the same work window.
         .onChange(of: model.shouldOpenSettings) { shouldOpen in
             guard shouldOpen else { return }
             NSApp.activateForUI()
-            openWindow(id: "settings")
+            openWindow(id: "main")
             model.acknowledgeSettingsWindow()
         }
-        // A project to choose opens the question window by itself; the same choice
-        // stays available in the menu.
+        .onChange(of: model.shouldOpenMain) { shouldOpen in
+            guard shouldOpen else { return }
+            NSApp.activateForUI()
+            openWindow(id: "main")
+            model.acknowledgeMainWindow()
+        }
+        // A project to choose opens the question over the work window; the same
+        // choice stays available in the menu.
         .onChange(of: model.pendingWifiProjectSelection) { selection in
             guard selection != nil else { return }
             NSApp.activateForUI()
-            openWindow(id: "project-prompt")
+            openWindow(id: "main")
         }
     }
 }

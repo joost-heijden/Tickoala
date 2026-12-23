@@ -12,6 +12,13 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var availableVersion: String?
     /// Is the daily check enabled? The menu uses this to show the right button.
     @Published private(set) var isEnabled: Bool
+    /// Whether a request is in flight, shown by the settings pane.
+    @Published private(set) var isChecking = false
+    /// The last check attempt's error, when it failed. Kept for the settings pane;
+    /// the menu stays quiet so a flaky network is not a nag.
+    @Published private(set) var lastError: String?
+    /// When a check last completed successfully, for honest status text.
+    @Published private(set) var lastSuccess: Date?
 
     /// Key in UserDefaults with which the user turns the check off. Deliberately
     /// not in the settings table: that is Int-based, is shared with the adapter
@@ -65,12 +72,25 @@ final class UpdateChecker: ObservableObject {
         startFetch()
     }
 
-    /// Manual check from the menu; ignores the day, because the user explicitly asks now.
+    /// Manual check from the settings pane; ignores the day and the automatic
+    /// switch, because the user explicitly asks now.
     func checkNow() {
-        guard isEnabled, !isFetching else { return }
+        guard !isFetching else { return }
         defaults.set(Date(), forKey: Self.lastCheckKey)
         availableVersion = nil
+        lastError = nil
         startFetch()
+    }
+
+    /// Honest status text: not checked, checked at a time, failed, or disabled.
+    var statusText: String {
+        if isFetching { return "Checking…" }
+        if !isEnabled && lastSuccess == nil { return "Automatic check is off. Use Check now to look once." }
+        if let lastError { return "The last check failed: \(lastError)" }
+        if let lastSuccess {
+            return "Checked \(Formatting.day(lastSuccess)) \(Formatting.clock(lastSuccess)) · you are on the latest version."
+        }
+        return "Not checked yet."
     }
 
     /// Turns the check off. From the menu, because there is no settings screen.
@@ -89,11 +109,15 @@ final class UpdateChecker: ObservableObject {
 
     private func startFetch() {
         isFetching = true
+        isChecking = true
         Task { await fetch() }
     }
 
     private func fetch() async {
-        defer { isFetching = false }
+        defer {
+            isFetching = false
+            isChecking = false
+        }
 
         var request = URLRequest(url: Self.tagsURL)
         request.timeoutInterval = 10
@@ -105,10 +129,16 @@ final class UpdateChecker: ObservableObject {
         do {
             let (data, response) = try await session.data(for: request)
             // No tags or a different status: then there is nothing new to report.
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                lastError = "GitHub returned an unexpected response."
+                return
+            }
             availableVersion = VersionCheck.newerVersion(current: currentVersion, available: Self.tagNames(in: data))
+            lastError = nil
+            lastSuccess = Date()
         } catch {
-            // No network or a timeout: visibly doing nothing is exactly the point.
+            // No network or a timeout: quietly remember it for the settings pane.
+            lastError = error.localizedDescription
         }
     }
 

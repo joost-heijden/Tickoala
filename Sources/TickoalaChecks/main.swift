@@ -2,6 +2,7 @@ import Foundation
 
 // All times in the checks are local time; the suite therefore runs in any time zone.
 timerChecks()
+timerSwitchChecks()
 formattingChecks()
 projectChecks()
 budgetChecks()
@@ -29,6 +30,7 @@ reportChecks()
 adapterChecks()
 versionChecks()
 invoiceChecks()
+invoicePeriodChecks()
 vatChecks()
 ublChecks()
 smtpChecks()

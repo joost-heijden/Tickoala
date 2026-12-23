@@ -9,37 +9,78 @@ struct CustomersWindow: View {
     @ObservedObject var model: AppModel
     @State private var showingAdd = false
     @State private var showArchived = false
+    /// The list's own selection, limited to the rows currently visible. Switching
+    /// Active/Archived can therefore never leave another customer's form open.
+    @State private var selection: Int64?
 
     var body: some View {
         NavigationSplitView {
             customerList
-                .navigationSplitViewColumnWidth(min: 200, ideal: 240)
+                .navigationSplitViewColumnWidth(min: 200, ideal: 210)
         } detail: {
-            if let customer = model.managedCustomer {
+            if let customer = selectedVisibleCustomer {
                 CustomerForm(model: model, profile: customer)
                     .id(customer.id)
-                    .navigationTitle(customer.name)
             } else {
                 emptyState
             }
         }
         // The list and one form side by side; the form scrolls on its own, so the
         // window can stay narrow.
-        .frame(minWidth: 720, minHeight: 460)
+        .frame(minWidth: 700, minHeight: 460)
         .tickoalaWindowBackground()
         .sheet(isPresented: $showingAdd) {
             AddCustomerSheet(model: model) { showingAdd = false }
         }
         .onAppear {
+            syncSelection()
             if model.wantsNewCustomerForm {
                 model.wantsNewCustomerForm = false
                 showingAdd = true
             }
         }
+        .onChange(of: model.selectedCustomerId) { _ in syncSelection() }
+        .onChange(of: model.wantsNewCustomerForm) { wants in
+            if wants {
+                model.wantsNewCustomerForm = false
+                showingAdd = true
+            }
+        }
+        .onChange(of: showArchived) { _ in
+            if let selection, !visibleProfiles.contains(where: { $0.id == selection }) {
+                self.selection = visibleProfiles.first?.id
+                model.selectedCustomerId = self.selection
+            }
+        }
+        .onChange(of: selection) { newValue in
+            if let newValue { model.selectedCustomerId = newValue }
+        }
+        .onChange(of: model.allProfiles.map(\.id)) { _ in
+            if let selection, !visibleProfiles.contains(where: { $0.id == selection }) {
+                self.selection = visibleProfiles.first?.id
+            }
+        }
+    }
+
+    /// The visible customer behind the list selection; never falls back to a
+    /// customer outside the shown Active/Archived list.
+    private var selectedVisibleCustomer: Profile? {
+        guard let selection else { return nil }
+        return visibleProfiles.first { $0.id == selection }
+    }
+
+    private func syncSelection() {
+        let visible = visibleProfiles
+        if let current = selection, visible.contains(where: { $0.id == current }) { return }
+        if let selected = model.selectedCustomerId, visible.contains(where: { $0.id == selected }) {
+            selection = selected
+        } else {
+            selection = visible.first?.id
+        }
     }
 
     private var customerList: some View {
-        List(selection: $model.selectedCustomerId) {
+        List(selection: $selection) {
             ForEach(visibleProfiles, id: \.id) { profile in
                 HStack(spacing: 8) {
                     Image(systemName: "person.crop.circle")
@@ -96,13 +137,17 @@ struct CustomersWindow: View {
 
     private var emptyState: some View {
         VStack(spacing: 8) {
-            Text("No customer configured yet.")
+            Text(showArchived ? "No archived customers." : "No customer configured yet.")
                 .font(.headline)
-            Text("Add a customer with a Wi-Fi network and an hourly rate.")
+            Text(showArchived
+                 ? "Archived customers appear here; reactivate one to work with it again."
+                 : "Add a customer with a Wi-Fi network and an hourly rate.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            Button("Add customer") { showingAdd = true }
-                .padding(.top, 4)
+            if !showArchived {
+                Button("Add customer") { showingAdd = true }
+                    .padding(.top, 4)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -112,7 +157,14 @@ struct CustomersWindow: View {
 private struct CustomerForm: View {
     @ObservedObject var model: AppModel
     let profile: Profile
-    @Environment(\.openWindow) private var openWindow
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable {
+        case name
+        case billingAddress
+        case vatNumber
+        case billingEmail
+    }
 
     @State private var name = ""
     @State private var rateText = ""
@@ -144,6 +196,12 @@ private struct CustomerForm: View {
     @State private var billingCc = ""
     @State private var radius = 150
     @State private var confirmDelete = false
+    @State private var breakEnabled = false
+    @State private var breakMinutes = 30
+    @State private var breakThresholdHours = 6
+    @State private var breakThresholdMinutes = 0
+    @State private var kmRateText = ""
+    @State private var newProjectBudget = ""
 
     var body: some View {
         ScrollView {
@@ -161,20 +219,13 @@ private struct CustomerForm: View {
                     .padding(10)
                     .background(Color.gray.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
                 }
-                HStack {
-                    Spacer()
-                    Button("Open in a separate window") {
-                        model.detachedCustomerId = profile.id
-                        NSApp.activateForUI()
-                        openWindow(id: "customer-detail")
-                    }
-                    .controlSize(.small)
-                }
+                Group {
                 FormSection(title: "Customer") {
                     FormField(label: "Name") {
                         TextField("", text: $name)
                             .textFieldStyle(.roundedBorder)
                             .multilineTextAlignment(.leading)
+                            .focused($focusedField, equals: .name)
                             .onSubmit { save() }
                             .onChange(of: name) { _ in save() }
                     }
@@ -194,8 +245,6 @@ private struct CustomerForm: View {
                             .labelsHidden()
                             .frame(width: 130)
                             .onChange(of: currency) { _ in save() }
-                            Text("per hour")
-                                .foregroundStyle(.secondary)
                         }
                     }
                     FormField(label: "Travel rate") {
@@ -226,14 +275,83 @@ private struct CustomerForm: View {
                         .onChange(of: active) { _ in save() }
                 }
 
+                if model.allProjects(for: profile.id).isEmpty {
+                    FormSection(title: "First project") {
+                        Text("Add the project you work on, then start the timer right away.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            TextField("", text: $newProjectNumber, prompt: Text("Number"))
+                                .textFieldStyle(.roundedBorder)
+                                .multilineTextAlignment(.leading)
+                                .frame(width: 80)
+                            TextField("", text: $newProjectName, prompt: Text("Project name"))
+                                .textFieldStyle(.roundedBorder)
+                                .multilineTextAlignment(.leading)
+                                .onSubmit { addProject() }
+                            TextField("", text: $newProjectBudget, prompt: Text("Budget h, optional"))
+                                .textFieldStyle(.roundedBorder)
+                                .multilineTextAlignment(.leading)
+                                .frame(width: 110)
+                            Button("Add & start") { addProject(start: true) }
+                                .disabled(!canAddProject)
+                        }
+                    }
+                }
+
+                FormSection(title: "Agreements") {
+                    Toggle("Automatically deduct break", isOn: $breakEnabled)
+                        .onChange(of: breakEnabled) { _ in saveBreak() }
+                    HStack {
+                        Text("Break duration")
+                        Spacer()
+                        Stepper(value: $breakMinutes, in: 0...240, step: 5) {
+                            Text("\(breakMinutes) minutes").monospacedDigit()
+                        }
+                        .onChange(of: breakMinutes) { _ in saveBreak() }
+                        .frame(width: 200, alignment: .trailing)
+                    }
+                    .disabled(!breakEnabled)
+                    HStack {
+                        Text("Deduct from")
+                        Spacer()
+                        Stepper(value: $breakThresholdHours, in: 0...24) {
+                            Text("\(breakThresholdHours) h").monospacedDigit()
+                        }
+                        .onChange(of: breakThresholdHours) { _ in saveBreak() }
+                        .frame(width: 100, alignment: .trailing)
+                        Stepper(value: $breakThresholdMinutes, in: 0...55, step: 5) {
+                            Text("\(breakThresholdMinutes) min").monospacedDigit()
+                        }
+                        .onChange(of: breakThresholdMinutes) { _ in saveBreak() }
+                        .frame(width: 115, alignment: .trailing)
+                    }
+                    .disabled(!breakEnabled)
+                    FormField(label: "Mileage rate") {
+                        HStack(spacing: 4) {
+                            TextField("", text: $kmRateText, prompt: Text("0.23"))
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 70)
+                                .multilineTextAlignment(.leading)
+                                .onChange(of: kmRateText) { _ in saveKmRate() }
+                            Text("per km").foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("Break: \(model.breakRule(for: profile.id).summary)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 FormSection(title: "Invoicing") {
                     FormFieldStacked(label: "Billing address") {
                         TextField("", text: $billingAddress, axis: .vertical)
                             .lineLimit(2...4)
                             .textFieldStyle(.roundedBorder)
                             .multilineTextAlignment(.leading)
+                            .focused($focusedField, equals: .billingAddress)
                             .onChange(of: billingAddress) { _ in saveInvoicing() }
                     }
+                    .id("billingAddress")
                     FormField(label: "VAT number") {
                         TextField("", text: $vatNumber)
                             .textFieldStyle(.roundedBorder)
@@ -342,17 +460,20 @@ private struct CustomerForm: View {
                             .onChange(of: retainerEnd) { _ in saveRetainer() }
                     }
                     Text("A fixed amount per period, put on the invoice automatically. Empty means none. "
-                         + "For a support contract without tracked hours, generate the invoice on its own "
-                         + "with `tickoala retainer render-invoices`.")
+                         + "Invoices for a support contract without tracked hours are issued from Invoicing.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
                 FormSection(title: "Networks") {
                     if profile.wifiContexts.isEmpty {
-                        Text("No networks linked — the tracker will not start automatically.")
-                            .font(.callout)
-                            .foregroundStyle(.orange)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text("No networks linked — the tracker will not start automatically.")
+                                .foregroundStyle(.primary)
+                        }
+                        .font(.callout)
                     }
                     ForEach(profile.wifiContexts, id: \.self) { context in
                         HStack {
@@ -411,6 +532,16 @@ private struct CustomerForm: View {
                 FormSection(title: "Projects") {
                     let projects = model.allProjects(for: profile.id)
                     let activeId = model.activeProjectId(for: profile.id)
+                    HStack {
+                        Text("Active projects and budget")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Manage budgets…") {
+                            model.projectsSheetProfileId = profile.id
+                        }
+                        .controlSize(.small)
+                    }
                     if projects.isEmpty {
                         Text("No projects yet. Add the first one below.")
                             .font(.callout)
@@ -433,6 +564,11 @@ private struct CustomerForm: View {
                                     .frame(width: 70, alignment: .leading)
                                 Text(project.name)
                                     .foregroundStyle(project.active ? .primary : .secondary)
+                                if let budget = model.budget(for: project.id) {
+                                    Text(budget.summary)
+                                        .font(.caption)
+                                        .foregroundStyle(budget.isOver ? Color.red : (budget.level == .nearLimit ? Color.orange : Color.secondary))
+                                }
                                 Spacer()
                                 if !project.active {
                                     Text("inactive")
@@ -448,14 +584,20 @@ private struct CustomerForm: View {
                             TextField("", text: $newProjectNumber, prompt: Text("Number"))
                                 .textFieldStyle(.roundedBorder)
                                 .multilineTextAlignment(.leading)
-                                .frame(width: 90)
+                                .frame(width: 80)
                             TextField("", text: $newProjectName, prompt: Text("Project name"))
                                 .textFieldStyle(.roundedBorder)
                                 .multilineTextAlignment(.leading)
                                 .onSubmit { addProject() }
+                            TextField("", text: $newProjectBudget, prompt: Text("Budget h"))
+                                .textFieldStyle(.roundedBorder)
+                                .multilineTextAlignment(.leading)
+                                .frame(width: 80)
                             Button("Add") { addProject() }
-                                .disabled(newProjectNumber.trimmingCharacters(in: .whitespaces).isEmpty
-                                          || newProjectName.trimmingCharacters(in: .whitespaces).isEmpty)
+                                .disabled(!canAddProject)
+                            Button("Add & start") { addProject(start: true) }
+                                .disabled(!canAddProject)
+                                .help("Add the project, make it active and start the timer")
                         }
                     }
                 }
@@ -475,10 +617,16 @@ private struct CustomerForm: View {
                     Button("Delete customer", role: .destructive) { confirmDelete = true }
                     Spacer()
                 }
+                }
+                .disabled(!profile.active)
             }
             .padding(16)
         }
-        .onAppear(perform: load)
+        .onAppear {
+            load()
+            DispatchQueue.main.async { focusRequestedField() }
+        }
+        .onChange(of: model.customerFocusField) { _ in focusRequestedField() }
         .confirmationDialog("Delete \(profile.name) with all projects and blocks?", isPresented: $confirmDelete) {
             Button("Delete", role: .destructive) { model.deleteCustomer(id: profile.id) }
             Button("Cancel", role: .cancel) {}
@@ -531,7 +679,51 @@ private struct CustomerForm: View {
         components.hour = rules.eveningStartMinutes / 60
         components.minute = rules.eveningStartMinutes % 60
         eveningStart = Formatting.calendar.date(from: components) ?? Date()
+        let breakRule = profile.breakRule
+        breakEnabled = breakRule.enabled
+        breakMinutes = breakRule.minutes
+        breakThresholdHours = breakRule.thresholdMinutes / 60
+        breakThresholdMinutes = breakRule.thresholdMinutes % 60
+        kmRateText = profile.kmRateCents > 0 ? Formatting.decimalAmount(cents: profile.kmRateCents) : ""
         loaded = true
+    }
+
+    private func focusRequestedField() {
+        guard let requested = model.customerFocusField else { return }
+        model.customerFocusField = nil
+        switch requested {
+        case "billingAddress": focusedField = .billingAddress
+        case "vatNumber": focusedField = .vatNumber
+        case "billingEmail": focusedField = .billingEmail
+        case "name": focusedField = .name
+        default: break
+        }
+    }
+
+    private func saveBreak() {
+        guard loaded else { return }
+        model.updateBreakRule(
+            profileId: profile.id,
+            rule: BreakRule(
+                enabled: breakEnabled,
+                minutes: breakMinutes,
+                thresholdMinutes: breakThresholdHours * 60 + breakThresholdMinutes
+            )
+        )
+    }
+
+    private func saveKmRate() {
+        guard loaded else { return }
+        let trimmed = kmRateText.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else {
+            model.setCustomerKmRate(id: profile.id, cents: 0)
+            return
+        }
+        guard let cents = Formatting.parseMoneyCents(trimmed) else {
+            model.errorMessage = "Cannot read the mileage rate: '\(trimmed)'."
+            return
+        }
+        model.setCustomerKmRate(id: profile.id, cents: cents)
     }
 
     private func saveBillingRules() {
@@ -640,17 +832,33 @@ private struct CustomerForm: View {
         model.setCustomerActive(id: profile.id, active: active)
     }
 
-    private func addProject() {
+    private var parsedProjectBudget: Int? {
+        let trimmed = newProjectBudget.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? 0 : Formatting.parseHoursMinutes(trimmed)
+    }
+
+    private var canAddProject: Bool {
+        !newProjectNumber.trimmingCharacters(in: .whitespaces).isEmpty
+            && !newProjectName.trimmingCharacters(in: .whitespaces).isEmpty
+            && parsedProjectBudget != nil
+    }
+
+    private func addProject(start: Bool = false) {
         let number = newProjectNumber.trimmingCharacters(in: .whitespaces)
         let name = newProjectName.trimmingCharacters(in: .whitespaces)
-        guard !number.isEmpty, !name.isEmpty else { return }
-        guard model.addProject(profileId: profile.id, number: number, name: name) else { return }
+        guard !number.isEmpty, !name.isEmpty, let budget = parsedProjectBudget else { return }
+        guard model.addProject(profileId: profile.id, number: number, name: name, budgetMinutes: budget) else { return }
         // Set it as the active project right away: you add it to work on it.
         if let created = model.allProjects(for: profile.id).first(where: { $0.number == number }) {
             model.selectProject(profileId: profile.id, projectId: created.id)
+            if start {
+                model.start(profileId: profile.id)
+                model.openWorkspace(tab: "today")
+            }
         }
         newProjectNumber = ""
         newProjectName = ""
+        newProjectBudget = ""
     }
 }
 
@@ -695,8 +903,6 @@ private struct AddCustomerSheet: View {
                         }
                         .labelsHidden()
                         .frame(width: 130)
-                        Text("per hour")
-                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -747,29 +953,5 @@ private struct AddCustomerSheet: View {
         }
         .padding(16)
         .frame(width: 480)
-    }
-}
-
-/// A customer in its own window, so one can be edited while another customer is
-/// open in the main list. It reads `detachedCustomerId` rather than the shared
-/// list selection.
-struct CustomerDetailWindow: View {
-    @ObservedObject var model: AppModel
-
-    var body: some View {
-        if let id = model.detachedCustomerId,
-           let customer = model.allProfiles.first(where: { $0.id == id }) {
-            CustomerForm(model: model, profile: customer)
-                .id(customer.id)
-                .navigationTitle(customer.name)
-                .frame(minWidth: 680, minHeight: 460)
-                .tickoalaWindowBackground()
-        } else {
-            VStack(spacing: 8) {
-                Text("Choose a customer in the Customers window.")
-                    .foregroundStyle(.secondary)
-            }
-            .frame(width: 480, height: 320)
-        }
     }
 }

@@ -7,6 +7,7 @@ import TickoalaCore
 /// ships with the system, so there is still no dependency.
 struct ChartPane: View {
     @ObservedObject var model: AppModel
+    var onSelectDay: ((Date) -> Void)? = nil
     @AppStorage("chart-stacked") private var stacked = true
     @AppStorage("chart-metric") private var metricRaw = Metric.hours.rawValue
 
@@ -35,6 +36,20 @@ struct ChartPane: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Spacer()
+                if model.overviewCurrencies.count > 1, metric == .amount {
+                    Picker("", selection: Binding(
+                        get: { model.chartCurrency },
+                        set: { model.preferredChartCurrency = $0 }
+                    )) {
+                        ForEach(model.overviewCurrencies, id: \.self) { currency in
+                            Text(currency.rawValue).tag(currency)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .help("Show one currency; amounts in different currencies are never added")
+                }
                 if model.chartHasAmount {
                     Picker("", selection: $metricRaw) {
                         Text("Hours").tag(Metric.hours.rawValue)
@@ -52,7 +67,7 @@ struct ChartPane: View {
             .padding(.horizontal, 12)
             .padding(.top, 8)
 
-            if model.overviewByDayProject.isEmpty {
+            if rows.isEmpty {
                 VStack {
                     Spacer()
                     Text("No work in this period.")
@@ -61,6 +76,21 @@ struct ChartPane: View {
                 }
                 .frame(maxWidth: .infinity)
             } else {
+                if let onSelectDay {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Text("Open a day:")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            ForEach(dayTicks, id: \.self) { day in
+                                Button(shortDay(day)) { onSelectDay(day) }
+                                    .controlSize(.small)
+                                    .help("Show the blocks of \(Formatting.day(day))")
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                    }
+                }
                 chart
                     .padding(.horizontal, 12)
                     .padding(.bottom, 10)
@@ -74,8 +104,12 @@ struct ChartPane: View {
         return stacked ? "\(what), split by project" : what
     }
 
+    private var rows: [AppModel.DayProjectTotal] {
+        metric == .amount ? model.chartRows(for: model.chartCurrency) : model.overviewByDayProject
+    }
+
     private var chart: some View {
-        Chart(model.overviewByDayProject) { row in
+        Chart(rows) { row in
             BarMark(
                 // A point x (not `unit: .day`) so the bar sits at the day and the
                 // explicit day ticks line up with it. `foregroundStyle(by:)` alone
@@ -126,7 +160,7 @@ struct ChartPane: View {
 
     /// Half-open day range so every bar sits in the middle of its day.
     private var xDomain: ClosedRange<Date> {
-        let days = Set(model.overviewByDayProject.map(\.day)).sorted()
+        let days = Set(rows.map(\.day)).sorted()
         let calendar = Formatting.calendar
         let first = (days.first ?? Date()).addingTimeInterval(-12 * 3600)
         let lastDay = days.last ?? Date()
@@ -136,13 +170,13 @@ struct ChartPane: View {
 
     /// Every day that has a bar, so the axis shows days and not hours.
     private var dayTicks: [Date] {
-        Set(model.overviewByDayProject.map(\.day)).sorted()
+        Set(rows.map(\.day)).sorted()
     }
 
     private func shortDay(_ day: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "d MMM"
+        formatter.dateFormat = "EEE d MMM"
         return formatter.string(from: day)
     }
 }

@@ -7,27 +7,39 @@ import TickoalaCore
 /// daily work.
 struct SettingsWindow: View {
     @ObservedObject var model: AppModel
+    @State private var tab = "General"
 
     var body: some View {
-        TabView {
+        TabView(selection: $tab) {
             GeneralSettings(model: model)
                 .tabItem { Label("General", systemImage: "gearshape") }
-            ManageSettings(model: model)
-                .tabItem { Label("Manage", systemImage: "rectangle.3.group") }
+                .tag("General")
             DetectionSettings(model: model)
                 .tabItem { Label("Detection", systemImage: "wifi") }
+                .tag("Detection")
             BreakWindow(model: model)
                 .tabItem { Label("Workday", systemImage: "sun.max") }
+                .tag("Workday")
             InvoiceSettingsWindow(model: model)
                 .tabItem { Label("Invoices", systemImage: "doc.text") }
+                .tag("Invoices")
             UpdateSettings(model: model)
                 .tabItem { Label("Updates", systemImage: "arrow.down.circle") }
+                .tag("Updates")
         }
         // macOS draws the tab strip flush against the title bar; a little top
         // margin keeps it clear of the window title.
         .padding(.top, 8)
         .frame(minWidth: 620, minHeight: 520)
         .tickoalaWindowBackground()
+        .onAppear(perform: applyRequestedTab)
+        .onChange(of: model.requestedSettingsTab) { _ in applyRequestedTab() }
+    }
+
+    private func applyRequestedTab() {
+        guard let requested = model.requestedSettingsTab else { return }
+        tab = requested
+        model.requestedSettingsTab = nil
     }
 }
 
@@ -48,8 +60,11 @@ private struct GeneralSettings: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if let error = model.launchAtLogin.errorMessage {
-                        Text(error)
-                            .foregroundStyle(.orange)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(error).foregroundStyle(.primary)
+                        }
                         Button("Open Login Items") {
                             model.launchAtLogin.openLoginItemsSettings()
                         }
@@ -94,9 +109,13 @@ private struct GeneralSettings: View {
                                 Button("Send now") { model.sendWeeklySummaryNow() }
                             }
                         } else {
-                            Text("Set the SMTP server under Invoice settings first.")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
+                            HStack(spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                Text("Set the SMTP server under Invoice settings first.")
+                                    .font(.caption)
+                                    .foregroundStyle(.primary)
+                            }
                         }
                     }
                 }
@@ -108,12 +127,20 @@ private struct GeneralSettings: View {
                     }
                 }
 
+                FormSection(title: "Data") {
+                    HStack {
+                        Button("Import time entries…") { model.importEntriesPanel() }
+                        Button("Back up everything…") { model.backupToFilePanel() }
+                        Button("Restore a backup…") { model.restoreFromFilePanel() }
+                        Spacer()
+                    }
+                }
+
                 FormSection(title: "About") {
                     LabeledContent("Version", value: model.updateChecker.currentVersion)
                     HStack {
                         Button("Show welcome screen") {
-                            NSApp.activateForUI()
-                            openWindow(id: "welcome")
+                            model.showWelcomeSheet = true
                         }
                         Button("View on GitHub") {
                             NSWorkspace.shared.open(UpdateChecker.repositoryURL)
@@ -195,73 +222,6 @@ private struct DetectionSettings: View {
     }
 }
 
-/// The way in to everything that is not an app-wide setting: customers, projects,
-/// corrections, invoices, expenses and the VAT return each have their own window.
-/// This tab is the map, so it is clear where a thing is configured.
-private struct ManageSettings: View {
-    @ObservedObject var model: AppModel
-    @Environment(\.openWindow) private var openWindow
-
-    private struct Destination: Identifiable {
-        let id: String
-        let title: String
-        let symbol: String
-        /// Which workspace tab this belongs to. When set, Open goes to the one
-        /// work window instead of opening yet another window.
-        var tab: String? = nil
-        var section: String? = nil
-    }
-
-    private let destinations: [Destination] = [
-        Destination(id: "customers", title: "Customers", symbol: "person.2", tab: "customers"),
-        Destination(id: "projects", title: "Projects", symbol: "folder"),
-        Destination(id: "overview", title: "Overview and corrections", symbol: "calendar", tab: "hours"),
-        Destination(id: "invoices", title: "Invoices", symbol: "doc.text", tab: "invoicing", section: "documents"),
-        Destination(id: "expenses", title: "Expenses and mileage", symbol: "creditcard", tab: "invoicing", section: "costs"),
-        Destination(id: "vat", title: "VAT return", symbol: "percent", tab: "invoicing", section: "vat"),
-    ]
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                FormSection(title: "Manage") {
-                    ForEach(destinations) { destination in
-                        HStack(alignment: .firstTextBaseline, spacing: 12) {
-                            Image(systemName: destination.symbol)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 20)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(destination.title).font(.headline)
-                            }
-                            Spacer(minLength: 8)
-                            Button("Open") {
-                                NSApp.activateForUI()
-                                if let tab = destination.tab {
-                                    model.requestedWorkspaceTab = tab
-                                    model.requestedInvoicingSection = destination.section
-                                    openWindow(id: "main")
-                                } else {
-                                    openWindow(id: destination.id)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                FormSection(title: "Settings tabs") {
-                    Text("General — start at login, the running month revenue and budget warnings.")
-                    Text("Detection — Wi-Fi network or location, plus the Location Services permission.")
-                    Text("Workday — day start and end, the project prompt, tags, idle detection, the automatic break deduction and the holidays and vacation days.")
-                    Text("Invoices — your sender details, VAT rate, logo, numbering and the email (SMTP) server.")
-                    Text("Updates — the version you are running and the daily check.")
-                }
-                .font(.callout)
-            }
-            .padding(14)
-        }
-    }
-}
-
 /// The daily version check and the escape hatch to turn it off.
 private struct UpdateSettings: View {
     @ObservedObject var model: AppModel
@@ -277,7 +237,7 @@ private struct UpdateSettings: View {
                             NSWorkspace.shared.open(UpdateChecker.releasesURL)
                         }
                     } else {
-                        Text("You are on the latest version.")
+                        Text(model.updateChecker.statusText)
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -294,8 +254,22 @@ private struct UpdateSettings: View {
                         }
                     ))
                     .toggleStyle(.switch)
-                    Button("Check now") { model.updateChecker.checkNow() }
-                        .disabled(!model.updateChecker.isEnabled)
+                    HStack {
+                        Button("Check now") { model.updateChecker.checkNow() }
+                            .disabled(model.updateChecker.isChecking)
+                        if model.updateChecker.isChecking {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    if let error = model.updateChecker.lastError {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text("Last check failed: \(error)")
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                        }
+                    }
                 }
             }
             .padding(16)

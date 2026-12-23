@@ -131,6 +131,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             .sink { [weak self] notice in
                 DispatchQueue.main.async { self?.announceWeeklySummary(notice) }
             }
+        // Optional launch flag for scripted checks: bring the work window up
+        // immediately, just like clicking the Dock icon.
+        if ProcessInfo.processInfo.environment["TICKOALA_OPEN_MAIN"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.model.requestMainWindow()
+            }
+        }
     }
 
     /// Sets up the notification buttons that answer the switch question.
@@ -384,11 +391,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         UNUserNotificationCenter.current().add(request)
     }
 
-    /// Clicking the Dock icon asks the app to reopen. Tickoala lives in the menu
-    /// bar, so the window that belongs to the icon is Settings; open it again and
-    /// suppress the standard behaviour, which would reopen the hub instead.
+    /// Clicking the Dock icon brings back the one work window where the user
+    /// left off. Tickoala lives in the menu bar; suppress the standard reopen.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        model.requestSettingsWindow()
+        model.requestMainWindow()
         return false
     }
 
